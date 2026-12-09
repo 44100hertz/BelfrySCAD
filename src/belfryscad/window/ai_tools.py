@@ -208,6 +208,10 @@ class AIToolContext:
     # not available until the render finishes -- pair it with
     # schedule_followup(when="render").
     request_render: Callable[[int | None, bool], bool] | None = None
+    # Starts a render and blocks up to `wait_s` seconds (cancellable),
+    # returning {ok, error, console, geometry} directly when it finishes in
+    # time, or {ok: None, status: "still rendering", ...} on timeout.
+    render_and_wait: Callable[[int | None, bool, float, object], dict] | None = None
     # Runs the mesh soundness check over the last render, on the GUI thread.
     # Slower than the other reads -- it is a full topology pass, and on the
     # merged mesh a union -- so it is its own call rather than part of the
