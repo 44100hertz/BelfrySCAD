@@ -4308,6 +4308,9 @@ class MainWindow(QMainWindow):
         # Release any AI follow-up that was waiting on a render: by now the
         # geometry is loaded, so the viewport grab and the measurements it
         # takes will reflect this render.
+        wait_ev = getattr(self, "_ai_render_wait_event", None)
+        if wait_ev is not None:
+            wait_ev.set()
         self._ai_chat_pane.on_render_finished()
 
         if (self._animate_pane.is_dumping() and self._dump_dir
@@ -5042,6 +5045,7 @@ class MainWindow(QMainWindow):
                             ask_user=self._ask_user_threadsafe,
                             live_state=self._live_state_threadsafe,
                             request_render=self._render_threadsafe,
+                            render_and_wait=self._render_and_wait_threadsafe,
                             check_geometry=self._check_geometry_threadsafe,
                             live_tabs=self._live_tabs_threadsafe,
                             project_dirs=self._project_dirs_threadsafe,
@@ -5782,6 +5786,53 @@ class MainWindow(QMainWindow):
         QMetaObject.invokeMethod(self, "_render_for_ai",
                                  Qt.ConnectionType.QueuedConnection)
         return True
+
+    def _render_and_wait_threadsafe(
+        self,
+        chat_id=None,
+        profile: bool = False,
+        wait_s: float = 15.0,
+        cancel=None,
+    ) -> dict:
+        """Start a render and wait up to `wait_s` seconds for it to finish,
+        returning console/geometry/error directly in one tool call."""
+        import threading
+        ev = threading.Event()
+        self._ai_render_wait_event = ev
+        if not self._render_threadsafe(chat_id, profile):
+            self._ai_render_wait_event = None
+            return {
+                "ok": False,
+                "error": "Nothing to render -- no script is open, or it is empty.",
+                "console": "",
+                "geometry": "",
+            }
+        deadline = time.monotonic() + max(0.5, float(wait_s))
+        try:
+            while not ev.is_set() and time.monotonic() < deadline:
+                if cancel is not None and cancel.is_set():
+                    return {"ok": False, "error": "Canceled.", "console": "", "geometry": ""}
+                ev.wait(timeout=0.1)
+        finally:
+            if getattr(self, "_ai_render_wait_event", None) is ev:
+                self._ai_render_wait_event = None
+
+        if not ev.is_set():
+            return {
+                "ok": None,
+                "status": "still rendering",
+                "note": ("Render is still running after "
+                         f"{wait_s:.0f}s; call cad.followup(..., when='render') "
+                         "to inspect once it finishes."),
+            }
+        state = self._live_state_threadsafe()
+        err = state.get("render_error") or ""
+        return {
+            "ok": not bool(err),
+            "error": err,
+            "console": state.get("console") or "",
+            "geometry": "" if err else (state.get("geometry") or ""),
+        }
 
     @Slot()
     def _render_for_ai(self):

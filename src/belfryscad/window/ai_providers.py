@@ -31,7 +31,7 @@ from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
 ANTHROPIC_VERSION = "2023-06-01"
-MAX_TOKENS = 4096
+MAX_TOKENS = 32768
 _TIMEOUT = 120
 
 
@@ -143,6 +143,12 @@ class ToolCall:
     id: str
     name: str
     arguments: dict
+    # Opaque provider metadata on tool calls (e.g. Gemini 4's
+    # extra_content.google.thought_signature) that must be echoed back.
+    extra_content: dict | None = None
+    # Non-empty when streamed JSON arguments were malformed or truncated at
+    # max_tokens, so the caller can report it clearly instead of running `{}`.
+    parse_error: str = ""
 
 
 @dataclass
@@ -157,10 +163,13 @@ class ChatMessage:
     # as a follow-up user message instead -- see ai_chat's worker.
     images: list[tuple[str, str]] = field(default_factory=list)
     # Chain-of-thought streamed in delta.reasoning_content / delta.reasoning
-    # by reasoning models (DeepSeek, Kimi, etc.). Echoed back on assistant
-    # tool-call messages within the active turn so multi-step tool loops
-    # keep their reasoning context intact.
+    # by reasoning models (DeepSeek, GLM, Kimi, etc.). Preserved across turns
+    # so KV-cache prefixes and multi-step tool reasoning stay intact.
     reasoning: str = ""
+    # OpenRouter's normalized cross-provider reasoning array (Gemini/Claude/GPT-6).
+    reasoning_details: list[dict] = field(default_factory=list)
+    # Anthropic native thinking / redacted_thinking blocks (with signature).
+    thinking_blocks: list[dict] = field(default_factory=list)
     # True for synthetic user messages created to deliver tool-returned images
     # (OpenAI/Anthropic chat APIs don't allow images inside tool results).
     synthetic: bool = False
@@ -168,11 +177,12 @@ class ChatMessage:
 
 @dataclass
 class StreamEvent:
-    kind: str                                   # "text_delta"|"reasoning_delta"|"tool_calls"|"usage"|"done"|"error"
+    kind: str                                   # "text_delta"|"reasoning_delta"|"reasoning_details"|"thinking_block"|"tool_calls"|"usage"|"done"|"error"
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     error: str | None = None
     usage: dict | None = None
+    data: object = None
 
 
 def estimate_context_tokens(
@@ -203,11 +213,11 @@ def format_token_count(tokens: int, exact: bool = False) -> str:
     return f"{prefix}{tokens} tok"
 
 
-# Context-budget defaults for HTTP providers. High enough for 128k-token
-# reasoning models while still preventing runaway multi-megabyte histories
-# and stale viewport screenshots from accumulating across turns.
-MAX_CONTEXT_CHARS = 320_000
-MAX_CONTEXT_IMAGES = 2
+# Keep base64 viewport images bounded so HTTP payloads don't grow to tens of
+# megabytes over a long visual session. Text and tool outputs are NOT
+# silently truncated by default -- modern models handle large contexts
+# natively, and blind mid-turn truncation causes hallucinations.
+MAX_CONTEXT_IMAGES = 8
 _OLD_TOOL_STUB = "[earlier tool output omitted to save context — re-read if needed]"
 _OLD_IMAGE_STUB = "[earlier image omitted to save context]"
 
@@ -239,23 +249,26 @@ def _active_turn_start(messages: list[ChatMessage]) -> int:
 
 def trim_messages_for_context(
     messages: list[ChatMessage],
-    max_chars: int = MAX_CONTEXT_CHARS,
+    max_chars: int | None = None,
     max_images: int = MAX_CONTEXT_IMAGES,
 ) -> list[ChatMessage]:
-    """Return a context-bounded copy of `messages` without mutating the input
-    or breaking assistant(tool_calls) -> tool(tool_call_id) pairing."""
+    """Return a copy of `messages` with old base64 images pruned (beyond
+    `max_images`). Text and tool outputs are kept intact unless an explicit
+    `max_chars` ceiling is passed."""
     out = [
         ChatMessage(
             role=m.role, text=m.text, tool_calls=list(m.tool_calls),
             tool_call_id=m.tool_call_id, tool_name=m.tool_name,
             images=list(m.images), reasoning=m.reasoning,
+            reasoning_details=list(m.reasoning_details),
+            thinking_blocks=list(m.thinking_blocks),
             synthetic=m.synthetic,
         )
         for m in messages
     ]
 
-    # 1. Keep images only on the most recent `max_images` image-bearing
-    # messages so old viewport captures don't bloat every subsequent request.
+    # Keep images only on the most recent `max_images` image-bearing
+    # messages so old viewport captures don't bloat HTTP request payloads.
     img_indices = [i for i, m in enumerate(out) if m.images]
     if len(img_indices) > max_images:
         for i in img_indices[:-max_images]:
@@ -263,7 +276,7 @@ def trim_messages_for_context(
             m.images = []
             m.text = f"{m.text}\n{_OLD_IMAGE_STUB}".strip() if m.text else _OLD_IMAGE_STUB
 
-    if sum(_message_chars(m) for m in out) <= max_chars:
+    if max_chars is None or sum(_message_chars(m) for m in out) <= max_chars:
         return out
 
     # 2. Compact tool results from earlier rounds (anything before the most
@@ -327,19 +340,30 @@ def _decoded_lines(resp) -> Iterator[str]:
         yield raw.decode("utf-8", errors="replace").rstrip("\r\n")
 
 
-def _finish(acc: dict) -> list[ToolCall]:
-    """Turn an accumulator of {index: {id, name, json_parts}} into ToolCalls,
-    ordered by index. Malformed/empty argument JSON degrades to {} rather
-    than raising -- run_tool reports the resulting TypeError back to the
-    model, which is more useful than killing the turn."""
+def _finish(acc: dict, truncated: bool = False) -> list[ToolCall]:
+    """Turn an accumulator of {index: {id, name, json_parts, extra_content}}
+    into ToolCalls, ordered by index. Malformed/truncated JSON records
+    `parse_error` so the caller can tell the model its output was cut off
+    instead of silently invoking the tool with `{}`."""
     calls = []
     for _idx, slot in sorted(acc.items()):
         raw = "".join(slot["json_parts"]).strip()
+        parse_err = ""
         try:
             args = json.loads(raw) if raw else {}
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as e:
             args = {}
-        calls.append(ToolCall(id=slot["id"], name=slot["name"], arguments=args))
+            parse_err = (
+                "truncated at output token limit" if truncated
+                else f"invalid JSON ({e.msg})"
+            )
+        calls.append(ToolCall(
+            id=slot["id"],
+            name=slot["name"],
+            arguments=args,
+            extra_content=slot.get("extra_content"),
+            parse_error=parse_err,
+        ))
     return calls
 
 
@@ -354,18 +378,26 @@ def _openai_messages(messages: list[ChatMessage]) -> list[dict]:
             out.append({"role": "tool", "tool_call_id": m.tool_call_id,
                         "content": m.text})
         elif m.role == "assistant" and m.tool_calls:
+            wire_calls = []
+            for c in m.tool_calls:
+                tc_dict = {
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.name,
+                                 "arguments": json.dumps(c.arguments)},
+                }
+                if c.extra_content:
+                    tc_dict["extra_content"] = c.extra_content
+                wire_calls.append(tc_dict)
             msg = {
                 "role": "assistant",
                 "content": m.text or None,
-                "tool_calls": [
-                    {"id": c.id, "type": "function",
-                     "function": {"name": c.name,
-                                  "arguments": json.dumps(c.arguments)}}
-                    for c in m.tool_calls
-                ],
+                "tool_calls": wire_calls,
             }
             if m.reasoning:
                 msg["reasoning_content"] = m.reasoning
+            if m.reasoning_details:
+                msg["reasoning_details"] = m.reasoning_details
             out.append(msg)
         elif m.images:
             content = ([{"type": "text", "text": m.text}] if m.text else []) + [
@@ -375,7 +407,13 @@ def _openai_messages(messages: list[ChatMessage]) -> list[dict]:
             ]
             out.append({"role": m.role, "content": content})
         else:
-            out.append({"role": m.role, "content": m.text})
+            msg = {"role": m.role, "content": m.text}
+            if m.role == "assistant":
+                if m.reasoning:
+                    msg["reasoning_content"] = m.reasoning
+                if m.reasoning_details:
+                    msg["reasoning_details"] = m.reasoning_details
+            out.append(msg)
     return out
 
 
@@ -401,20 +439,29 @@ def _parse_openai_sse_lines(lines: Iterable[str]) -> Iterator[StreamEvent]:
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if reasoning:
                 yield StreamEvent(kind="reasoning_delta", text=reasoning)
+            if isinstance(delta.get("reasoning_details"), list) and delta["reasoning_details"]:
+                yield StreamEvent(kind="reasoning_details", data=delta["reasoning_details"])
             if delta.get("content"):
                 yield StreamEvent(kind="text_delta", text=delta["content"])
             for tc in delta.get("tool_calls") or []:
                 slot = acc.setdefault(tc.get("index", 0),
-                                      {"id": "", "name": "", "json_parts": []})
+                                      {"id": "", "name": "", "json_parts": [],
+                                       "extra_content": None})
                 if tc.get("id"):
                     slot["id"] = tc["id"]
+                if tc.get("extra_content"):
+                    slot["extra_content"] = tc["extra_content"]
                 fn = tc.get("function") or {}
                 if fn.get("name"):
                     slot["name"] = fn["name"]
                 if fn.get("arguments"):
                     slot["json_parts"].append(fn["arguments"])
-            if choice.get("finish_reason") == "tool_calls" and acc:
+            finish_reason = choice.get("finish_reason")
+            if finish_reason == "tool_calls" and acc:
                 yield StreamEvent(kind="tool_calls", tool_calls=_finish(acc))
+                acc = {}
+            elif finish_reason == "length" and acc:
+                yield StreamEvent(kind="tool_calls", tool_calls=_finish(acc, truncated=True))
                 acc = {}
     if acc:
         yield StreamEvent(kind="tool_calls", tool_calls=_finish(acc))
@@ -482,8 +529,8 @@ def _anthropic_messages(messages: list[ChatMessage]) -> list[dict]:
                 {"type": "tool_result", "tool_use_id": m.tool_call_id,
                  "content": m.text},
             ]})
-        elif m.role == "assistant" and m.tool_calls:
-            blocks = []
+        elif m.role == "assistant" and (m.tool_calls or m.thinking_blocks):
+            blocks = list(m.thinking_blocks)
             if m.text:
                 blocks.append({"type": "text", "text": m.text})
             blocks += [{"type": "tool_use", "id": c.id, "name": c.name,
@@ -503,6 +550,7 @@ def _anthropic_messages(messages: list[ChatMessage]) -> list[dict]:
 
 def _parse_anthropic_sse_lines(lines: Iterable[str]) -> Iterator[StreamEvent]:
     acc: dict[int, dict] = {}
+    thinking_acc: dict[int, dict] = {}
     for line in lines:
         if not line.startswith("data:"):
             continue
@@ -514,18 +562,47 @@ def _parse_anthropic_sse_lines(lines: Iterable[str]) -> Iterator[StreamEvent]:
         etype = ev.get("type")
         if etype == "content_block_start":
             block = ev.get("content_block") or {}
-            if block.get("type") == "tool_use":
-                acc[ev.get("index", 0)] = {"id": block.get("id", ""),
-                                           "name": block.get("name", ""),
-                                           "json_parts": []}
+            btype = block.get("type")
+            idx = ev.get("index", 0)
+            if btype == "tool_use":
+                acc[idx] = {"id": block.get("id", ""),
+                            "name": block.get("name", ""),
+                            "json_parts": []}
+            elif btype == "thinking":
+                thinking_acc[idx] = {
+                    "type": "thinking",
+                    "thinking": block.get("thinking", ""),
+                    "signature": block.get("signature", ""),
+                }
+            elif btype == "redacted_thinking":
+                thinking_acc[idx] = {
+                    "type": "redacted_thinking",
+                    "data": block.get("data", ""),
+                }
         elif etype == "content_block_delta":
             delta = ev.get("delta") or {}
-            if delta.get("type") == "text_delta" and delta.get("text"):
+            dtype = delta.get("type")
+            idx = ev.get("index", 0)
+            if dtype == "text_delta" and delta.get("text"):
                 yield StreamEvent(kind="text_delta", text=delta["text"])
-            elif delta.get("type") == "input_json_delta":
-                slot = acc.get(ev.get("index", 0))
+            elif dtype == "thinking_delta" and delta.get("thinking"):
+                slot = thinking_acc.get(idx)
+                if slot is not None:
+                    slot["thinking"] += delta["thinking"]
+                yield StreamEvent(kind="reasoning_delta", text=delta["thinking"])
+            elif dtype == "signature_delta" and delta.get("signature"):
+                slot = thinking_acc.get(idx)
+                if slot is not None:
+                    slot["signature"] += delta["signature"]
+            elif dtype == "input_json_delta":
+                slot = acc.get(idx)
                 if slot is not None and delta.get("partial_json"):
                     slot["json_parts"].append(delta["partial_json"])
+        elif etype == "content_block_stop":
+            idx = ev.get("index", 0)
+            tblock = thinking_acc.pop(idx, None)
+            if tblock is not None:
+                yield StreamEvent(kind="thinking_block", data=tblock)
         elif etype == "message_start":
             usage = (ev.get("message") or {}).get("usage")
             if isinstance(usage, dict) and usage.get("input_tokens"):
@@ -534,8 +611,12 @@ def _parse_anthropic_sse_lines(lines: Iterable[str]) -> Iterator[StreamEvent]:
             usage = ev.get("usage")
             if isinstance(usage, dict) and usage.get("output_tokens"):
                 yield StreamEvent(kind="usage", usage=usage)
-            if ((ev.get("delta") or {}).get("stop_reason") == "tool_use") and acc:
+            stop_reason = (ev.get("delta") or {}).get("stop_reason")
+            if stop_reason == "tool_use" and acc:
                 yield StreamEvent(kind="tool_calls", tool_calls=_finish(acc))
+                acc = {}
+            elif stop_reason == "max_tokens" and acc:
+                yield StreamEvent(kind="tool_calls", tool_calls=_finish(acc, truncated=True))
                 acc = {}
         elif etype == "error":
             msg = (ev.get("error") or {}).get("message", "unknown error")
@@ -546,24 +627,51 @@ def _parse_anthropic_sse_lines(lines: Iterable[str]) -> Iterator[StreamEvent]:
     yield StreamEvent(kind="done")
 
 
+def _mark_anthropic_cache_breakpoint(messages: list[dict]) -> list[dict]:
+    """Attach an ephemeral cache_control breakpoint to the last user/tool
+    message so multi-round Opus/Sonnet loops get prefix caching."""
+    for i in range(len(messages) - 1, -1, -1):
+        if messages[i].get("role") == "user":
+            content = messages[i].get("content")
+            if isinstance(content, str):
+                messages[i] = {
+                    "role": "user",
+                    "content": [{"type": "text", "text": content,
+                                 "cache_control": {"type": "ephemeral"}}],
+                }
+            elif isinstance(content, list) and content:
+                blocks = [dict(b) for b in content]
+                blocks[-1]["cache_control"] = {"type": "ephemeral"}
+                messages[i] = {"role": "user", "content": blocks}
+            break
+    return messages
+
+
 def stream_anthropic(base_url: str, api_key: str, model: str,
                      messages: list[ChatMessage], tools: list[dict],
                      system: str = "",
                      cancel: threading.Event | None = None) -> Iterator[StreamEvent]:
+    wire_msgs = _mark_anthropic_cache_breakpoint(_anthropic_messages(messages))
     body = {
         "model": model,
         "max_tokens": MAX_TOKENS,
-        "messages": _anthropic_messages(messages),
+        "messages": wire_msgs,
         "stream": True,
     }
     if system:
-        body["system"] = system
+        body["system"] = [{
+            "type": "text",
+            "text": system,
+            "cache_control": {"type": "ephemeral"},
+        }]
     if tools:
-        body["tools"] = [
+        wire_tools = [
             {"name": t["name"], "description": t["description"],
              "input_schema": t["json_schema"]}
             for t in tools
         ]
+        wire_tools[-1]["cache_control"] = {"type": "ephemeral"}
+        body["tools"] = wire_tools
     req = Request(
         (base_url or "https://api.anthropic.com/v1").rstrip("/") + "/messages",
         data=json.dumps(body).encode("utf-8"),

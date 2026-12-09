@@ -515,10 +515,90 @@ class TestReasoningFeedback:
         wire = _openai_messages(msgs)[0]
         assert "reasoning_content" not in wire
 
-    def test_plain_assistant_message_does_not_leak_old_reasoning(self):
-        msgs = [ChatMessage(role="assistant", text="Done.", reasoning="old thoughts")]
+    def test_plain_assistant_message_preserves_reasoning_for_kv_cache(self):
+        msgs = [ChatMessage(role="assistant", text="Done.", reasoning="prior thoughts")]
         wire = _openai_messages(msgs)[0]
-        assert "reasoning_content" not in wire
+        assert wire["reasoning_content"] == "prior thoughts"
+
+    def test_gemini_extra_content_and_openrouter_reasoning_details_roundtrip(self):
+        sig = {"google": {"thought_signature": "sig_xyz"}}
+        lines = [
+            'data: {"choices":[{"delta":{"reasoning_details":[{"type":"reasoning.text","text":"plan"}]}}]}',
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",'
+            '"extra_content":{"google":{"thought_signature":"sig_xyz"}},'
+            '"function":{"name":"run_python","arguments":"{\\"code\\":\\"1\\"}"}}]}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+            "data: [DONE]",
+        ]
+        evs = _events(_parse_openai_sse_lines, lines)
+        details = next(e.data for e in evs if e.kind == "reasoning_details")
+        calls = next(e.tool_calls for e in evs if e.kind == "tool_calls")
+        assert calls[0].extra_content == sig
+
+        wire = _openai_messages([ChatMessage(
+            role="assistant", text="", reasoning_details=details, tool_calls=calls,
+        )])[0]
+        assert wire["reasoning_details"] == details
+        assert wire["tool_calls"][0]["extra_content"] == sig
+
+    def test_anthropic_thinking_block_with_signature_roundtrip(self):
+        lines = [
+            'data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}',
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Step A"}}',
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig123"}}',
+            'data: {"type":"content_block_stop","index":0}',
+            'data: {"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"t1","name":"run_python","input":{}}}',
+            'data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\\"code\\":\\"1\\"}"}}',
+            'data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}',
+        ]
+        evs = _events(_parse_anthropic_sse_lines, lines)
+        assert [e.text for e in evs if e.kind == "reasoning_delta"] == ["Step A"]
+        tblocks = [e.data for e in evs if e.kind == "thinking_block"]
+        assert tblocks == [{"type": "thinking", "thinking": "Step A", "signature": "sig123"}]
+        calls = next(e.tool_calls for e in evs if e.kind == "tool_calls")
+        wire = _anthropic_messages([ChatMessage(
+            role="assistant", thinking_blocks=tblocks, tool_calls=calls,
+        )])[0]
+        assert wire["content"][0] == {"type": "thinking", "thinking": "Step A", "signature": "sig123"}
+        assert wire["content"][1]["type"] == "tool_use"
+
+    def test_truncated_tool_call_sets_parse_error(self):
+        lines = [
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1",'
+            '"function":{"name":"run_python","arguments":"{\\"code\\": \\"unterminated"}}]}}]}',
+            'data: {"choices":[{"delta":{},"finish_reason":"length"}]}',
+            "data: [DONE]",
+        ]
+        evs = _events(_parse_openai_sse_lines, lines)
+        calls = next(e.tool_calls for e in evs if e.kind == "tool_calls")
+        assert calls[0].arguments == {}
+        assert "truncated" in calls[0].parse_error
+
+    def test_anthropic_prompt_caching_and_max_tokens(self, monkeypatch):
+        captured = {}
+
+        class _FakeResp:
+            def __enter__(self):
+                return iter([b'data: {"type":"message_stop"}\n'])
+
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            captured["body"] = json.loads(req.data.decode("utf-8"))
+            return _FakeResp()
+
+        monkeypatch.setattr(ai_providers, "urlopen", fake_urlopen)
+        tools = [{"name": "run_python", "description": "run", "json_schema": {"type": "object"}}]
+        list(ai_providers.stream_anthropic(
+            "https://api.anthropic.com/v1", "sk-ant", "claude-opus",
+            [ChatMessage(role="user", text="hi")], tools, system="Be helpful.",
+        ))
+        body = captured["body"]
+        assert body["max_tokens"] >= 16384
+        assert body["system"][0]["cache_control"] == {"type": "ephemeral"}
+        assert body["tools"][-1]["cache_control"] == {"type": "ephemeral"}
+        assert body["messages"][-1]["content"][-1]["cache_control"] == {"type": "ephemeral"}
 
 
 class TestTrimMessagesForContext:
@@ -596,6 +676,18 @@ class TestTrimMessagesForContext:
         assert trimmed[1].reasoning == ""
         assert trimmed[3].reasoning == "recent thought"
         assert trimmed[4].text == latest_script
+
+    def test_default_does_not_truncate_large_text_or_reasoning(self):
+        big = "x" * 200_000
+        msgs = [
+            ChatMessage(role="user", text="work"),
+            ChatMessage(role="assistant", reasoning="r" * 200_000,
+                        tool_calls=[ToolCall("t1", "run_python", {})]),
+            ChatMessage(role="tool", text=big, tool_call_id="t1", tool_name="run_python"),
+        ]
+        trimmed = ai_providers.trim_messages_for_context(msgs)
+        assert trimmed[1].reasoning == "r" * 200_000
+        assert trimmed[2].text == big
 
 
 class TestUsageAndTokenEstimates:
