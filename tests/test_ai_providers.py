@@ -476,3 +476,90 @@ class TestModelCapabilities:
     def test_missing_capabilities_key_is_an_empty_set(self, monkeypatch):
         self._fake_tags(monkeypatch, b'{"models":[{"name":"a"}]}')
         assert ai_providers.list_model_capabilities("http://x/v1")["a"] == set()
+
+
+class TestReasoningFeedback:
+    def test_parses_reasoning_content_deltas(self):
+        lines = [
+            'data: {"choices":[{"delta":{"reasoning_content":"Step 1. "}}]}',
+            'data: {"choices":[{"delta":{"reasoning_content":"Step 2."}}]}',
+            'data: {"choices":[{"delta":{"content":"Answer"}}]}',
+            "data: [DONE]",
+        ]
+        evs = _events(_parse_openai_sse_lines, lines)
+        assert [e.text for e in evs if e.kind == "reasoning_delta"] == ["Step 1. ", "Step 2."]
+        assert [e.text for e in evs if e.kind == "text_delta"] == ["Answer"]
+
+    def test_parses_reasoning_fallback_field(self):
+        lines = [
+            'data: {"choices":[{"delta":{"reasoning":"Thinking..."}}]}',
+            'data: {"choices":[{"delta":{"content":"Done"}}]}',
+            "data: [DONE]",
+        ]
+        evs = _events(_parse_openai_sse_lines, lines)
+        assert [e.text for e in evs if e.kind == "reasoning_delta"] == ["Thinking..."]
+
+    def test_openai_tool_call_message_echoes_reasoning_content(self):
+        msgs = [ChatMessage(
+            role="assistant", text="", reasoning="Need to read script first.",
+            tool_calls=[ToolCall("c1", "read_open_script", {"id": 1})],
+        )]
+        wire = _openai_messages(msgs)[0]
+        assert wire["reasoning_content"] == "Need to read script first."
+
+    def test_openai_tool_call_message_omits_empty_reasoning(self):
+        msgs = [ChatMessage(
+            role="assistant", text="",
+            tool_calls=[ToolCall("c1", "read_open_script", {"id": 1})],
+        )]
+        wire = _openai_messages(msgs)[0]
+        assert "reasoning_content" not in wire
+
+    def test_plain_assistant_message_does_not_leak_old_reasoning(self):
+        msgs = [ChatMessage(role="assistant", text="Done.", reasoning="old thoughts")]
+        wire = _openai_messages(msgs)[0]
+        assert "reasoning_content" not in wire
+
+
+class TestTrimMessagesForContext:
+    def test_prunes_older_images_without_mutating_input(self):
+        msgs = [
+            ChatMessage(role="user", text="v1", images=[("img1", "image/png")]),
+            ChatMessage(role="assistant", text="ok1"),
+            ChatMessage(role="user", text="v2", images=[("img2", "image/png")]),
+            ChatMessage(role="assistant", text="ok2"),
+            ChatMessage(role="user", text="v3", images=[("img3", "image/png")]),
+        ]
+        trimmed = ai_providers.trim_messages_for_context(msgs, max_images=2)
+        assert trimmed[0].images == []
+        assert "earlier image omitted" in trimmed[0].text
+        assert trimmed[2].images == [("img2", "image/png")]
+        assert trimmed[4].images == [("img3", "image/png")]
+        # Original list untouched
+        assert msgs[0].images == [("img1", "image/png")]
+
+    def test_compacts_earlier_tool_outputs_before_dropping_turns(self):
+        big = "x" * 2000
+        msgs = [
+            ChatMessage(role="user", text="inspect"),
+            ChatMessage(role="assistant", tool_calls=[ToolCall("t1", "read_library_file", {})]),
+            ChatMessage(role="tool", text=big, tool_call_id="t1", tool_name="read_library_file"),
+            ChatMessage(role="assistant", tool_calls=[ToolCall("t2", "read_open_script", {})]),
+            ChatMessage(role="tool", text="cube(1);", tool_call_id="t2", tool_name="read_open_script"),
+        ]
+        trimmed = ai_providers.trim_messages_for_context(msgs, max_chars=500)
+        assert "earlier tool output omitted" in trimmed[2].text
+        # Most recent tool round stays intact
+        assert trimmed[4].text == "cube(1);"
+
+    def test_drops_oldest_completed_turns_preserving_active_turn(self):
+        msgs = [
+            ChatMessage(role="user", text="a" * 600),
+            ChatMessage(role="assistant", text="b" * 600),
+            ChatMessage(role="user", text="current question"),
+            ChatMessage(role="assistant", tool_calls=[ToolCall("t1", "read_console", {})]),
+            ChatMessage(role="tool", text="ok", tool_call_id="t1", tool_name="read_console"),
+        ]
+        trimmed = ai_providers.trim_messages_for_context(msgs, max_chars=500)
+        assert [m.role for m in trimmed] == ["user", "assistant", "tool"]
+        assert trimmed[0].text == "current question"

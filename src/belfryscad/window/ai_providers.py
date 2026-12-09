@@ -156,14 +156,118 @@ class ChatMessage:
     # hold images in the OpenAI protocol, so a viewport grab is delivered
     # as a follow-up user message instead -- see ai_chat's worker.
     images: list[tuple[str, str]] = field(default_factory=list)
+    # Chain-of-thought streamed in delta.reasoning_content / delta.reasoning
+    # by reasoning models (DeepSeek, Kimi, etc.). Echoed back on assistant
+    # tool-call messages within the active turn so multi-step tool loops
+    # keep their reasoning context intact.
+    reasoning: str = ""
 
 
 @dataclass
 class StreamEvent:
-    kind: str                                   # "text_delta"|"tool_calls"|"done"|"error"
+    kind: str                                   # "text_delta"|"reasoning_delta"|"tool_calls"|"done"|"error"
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     error: str | None = None
+
+
+# Context-budget defaults for HTTP providers. Keeps total prompt text well
+# inside 64k-token endpoints (leaving room for system prompt, tool schemas,
+# reasoning tokens and the reply) and prevents base64 viewport screenshots
+# from accumulating across turns.
+MAX_CONTEXT_CHARS = 120_000
+MAX_CONTEXT_IMAGES = 2
+_OLD_TOOL_STUB = "[earlier tool output omitted to save context — re-read if needed]"
+_OLD_IMAGE_STUB = "[earlier image omitted to save context]"
+
+
+def _message_chars(m: ChatMessage) -> int:
+    total = len(m.text) + len(m.reasoning)
+    for c in m.tool_calls:
+        total += len(c.name) + len(json.dumps(c.arguments))
+    return total
+
+
+def _active_turn_start(messages: list[ChatMessage]) -> int:
+    """Index of the latest user message that started a turn (not a synthetic
+    image-delivery user message immediately following a tool result)."""
+    for i in range(len(messages) - 1, -1, -1):
+        m = messages[i]
+        if m.role == "user":
+            if m.images and not m.text and i > 0 and messages[i - 1].role == "tool":
+                continue
+            return i
+    return 0
+
+
+def trim_messages_for_context(
+    messages: list[ChatMessage],
+    max_chars: int = MAX_CONTEXT_CHARS,
+    max_images: int = MAX_CONTEXT_IMAGES,
+) -> list[ChatMessage]:
+    """Return a context-bounded copy of `messages` without mutating the input
+    or breaking assistant(tool_calls) -> tool(tool_call_id) pairing."""
+    out = [
+        ChatMessage(
+            role=m.role, text=m.text, tool_calls=list(m.tool_calls),
+            tool_call_id=m.tool_call_id, tool_name=m.tool_name,
+            images=list(m.images), reasoning=m.reasoning,
+        )
+        for m in messages
+    ]
+
+    # 1. Keep images only on the most recent `max_images` image-bearing
+    # messages so old viewport captures don't bloat every subsequent request.
+    img_indices = [i for i, m in enumerate(out) if m.images]
+    if len(img_indices) > max_images:
+        for i in img_indices[:-max_images]:
+            m = out[i]
+            m.images = []
+            m.text = f"{m.text}\n{_OLD_IMAGE_STUB}".strip() if m.text else _OLD_IMAGE_STUB
+
+    if sum(_message_chars(m) for m in out) <= max_chars:
+        return out
+
+    # 2. Compact tool results from earlier rounds (anything before the most
+    # recent assistant tool_calls message).
+    last_tc_idx = -1
+    for i in range(len(out) - 1, -1, -1):
+        if out[i].role == "assistant" and out[i].tool_calls:
+            last_tc_idx = i
+            break
+    for i, m in enumerate(out):
+        if sum(_message_chars(x) for x in out) <= max_chars:
+            return out
+        if m.role == "tool" and (last_tc_idx < 0 or i < last_tc_idx) and len(m.text) > 500:
+            m.text = _OLD_TOOL_STUB
+
+    # 3. Drop oldest completed turns before the active turn.
+    active_start = _active_turn_start(out)
+    while active_start > 0 and sum(_message_chars(x) for x in out) > max_chars:
+        # Advance to the next user turn boundary (or active_start).
+        next_turn = active_start
+        for j in range(1, active_start):
+            if out[j].role == "user" and not (
+                out[j].images and not out[j].text and out[j - 1].role == "tool"
+            ):
+                next_turn = j
+                break
+        out = out[next_turn:]
+        active_start -= next_turn
+
+    # 4. If even the active turn alone is still over budget, trim oversized
+    # tool outputs from earlier rounds inside it (preserving message pairing).
+    if sum(_message_chars(x) for x in out) > max_chars:
+        for m in out:
+            if sum(_message_chars(x) for x in out) <= max_chars:
+                break
+            if m.role == "tool" and len(m.text) > 8_000:
+                m.text = (
+                    m.text[:8_000]
+                    + "\n... [output truncated to fit context budget]"
+                )
+
+    return out
 
 
 def _decoded_lines(resp) -> Iterator[str]:
@@ -198,7 +302,7 @@ def _openai_messages(messages: list[ChatMessage]) -> list[dict]:
             out.append({"role": "tool", "tool_call_id": m.tool_call_id,
                         "content": m.text})
         elif m.role == "assistant" and m.tool_calls:
-            out.append({
+            msg = {
                 "role": "assistant",
                 "content": m.text or None,
                 "tool_calls": [
@@ -207,7 +311,10 @@ def _openai_messages(messages: list[ChatMessage]) -> list[dict]:
                                   "arguments": json.dumps(c.arguments)}}
                     for c in m.tool_calls
                 ],
-            })
+            }
+            if m.reasoning:
+                msg["reasoning_content"] = m.reasoning
+            out.append(msg)
         elif m.images:
             content = ([{"type": "text", "text": m.text}] if m.text else []) + [
                 {"type": "image_url",
@@ -234,6 +341,9 @@ def _parse_openai_sse_lines(lines: Iterable[str]) -> Iterator[StreamEvent]:
             continue
         for choice in chunk.get("choices", []):
             delta = choice.get("delta") or {}
+            reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+            if reasoning:
+                yield StreamEvent(kind="reasoning_delta", text=reasoning)
             if delta.get("content"):
                 yield StreamEvent(kind="text_delta", text=delta["content"])
             for tc in delta.get("tool_calls") or []:

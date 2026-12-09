@@ -451,3 +451,53 @@ class TestViewViewportOptions:
         ctx = self._ctx_cap(tmp_path, calls)
         assert isinstance(view_viewport(ctx, elevation=90), ToolImage)
         assert isinstance(view_viewport(ctx, elevation=-90), ToolImage)
+
+
+class TestBoundedFileReads:
+    def test_read_library_file_line_range(self, tmp_path):
+        (tmp_path / "lib.scad").write_text("line1\nline2\nline3\nline4\n")
+        out = read_library_file(_ctx(tmp_path), "lib.scad", start_line=2, end_line=3)
+        assert out == "line2\nline3\n"
+
+    def test_read_library_file_invalid_range(self, tmp_path):
+        (tmp_path / "lib.scad").write_text("line1\nline2\n")
+        assert "start_line must be >= 1" in read_library_file(
+            _ctx(tmp_path), "lib.scad", start_line=0)
+        assert "end_line (1) must be >= start_line (2)" in read_library_file(
+            _ctx(tmp_path), "lib.scad", start_line=2, end_line=1)
+
+    def test_read_library_file_truncates_large_files(self, tmp_path):
+        from belfryscad.window.ai_tools import _MAX_READ_CHARS
+        lines = [f"// line {i:04d} " + ("x" * 70) + "\n" for i in range(1, 600)]
+        content = "".join(lines)
+        assert len(content) > _MAX_READ_CHARS
+        (tmp_path / "big.scad").write_text(content)
+        out = read_library_file(_ctx(tmp_path), "big.scad")
+        assert "truncated at line" in out
+        assert "start_line/end_line" in out
+        assert len(out) < len(content)
+
+
+class TestPromptAndToolConsistency:
+    def test_proposal_result_reflects_mode(self, tmp_path):
+        tabs = [TabSnapshot(1, "a.scad", None, False, "cube(1);\n")]
+        ctx_manual = _ctx(tmp_path, tabs, [])
+        ctx_manual.mode = MODE_MANUAL
+        assert "proposed to the user for review" in propose_script_edit(
+            ctx_manual, 1, "cube(2);\n", "bigger")
+
+        ctx_accept = _ctx(tmp_path, tabs, [])
+        ctx_accept.mode = MODE_ACCEPT
+        assert "applied immediately" in propose_script_edit(
+            ctx_accept, 1, "cube(2);\n", "bigger")
+
+    def test_read_profile_and_ask_user_descriptions_match_behavior(self):
+        from belfryscad.window.ai_tools import TOOLS
+        by_name = {t["name"]: t for t in TOOLS}
+        rp_desc = by_name["read_profile"]["description"]
+        assert "render(profile=true)" in rp_desc
+        assert "cannot start a profiled one" not in rp_desc
+
+        ask_desc = by_name["ask_user"]["description"]
+        assert "Blocks until" not in ask_desc
+        assert "Returns immediately" in ask_desc
