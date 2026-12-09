@@ -161,21 +161,52 @@ class ChatMessage:
     # tool-call messages within the active turn so multi-step tool loops
     # keep their reasoning context intact.
     reasoning: str = ""
+    # True for synthetic user messages created to deliver tool-returned images
+    # (OpenAI/Anthropic chat APIs don't allow images inside tool results).
+    synthetic: bool = False
 
 
 @dataclass
 class StreamEvent:
-    kind: str                                   # "text_delta"|"reasoning_delta"|"tool_calls"|"done"|"error"
+    kind: str                                   # "text_delta"|"reasoning_delta"|"tool_calls"|"usage"|"done"|"error"
     text: str = ""
     tool_calls: list[ToolCall] = field(default_factory=list)
     error: str | None = None
+    usage: dict | None = None
 
 
-# Context-budget defaults for HTTP providers. Keeps total prompt text well
-# inside 64k-token endpoints (leaving room for system prompt, tool schemas,
-# reasoning tokens and the reply) and prevents base64 viewport screenshots
-# from accumulating across turns.
-MAX_CONTEXT_CHARS = 120_000
+def estimate_context_tokens(
+    messages: list[ChatMessage],
+    system: str = "",
+    tools: list[dict] | None = None,
+) -> int:
+    """Rough token estimate (~4 chars/token, ~1k tokens/image) for live
+    context-usage display before or without server-reported `usage`."""
+    chars = len(system)
+    if tools:
+        # Exclude non-wire keys such as `handler` (Python callables).
+        chars += len(json.dumps([
+            {k: v for k, v in t.items() if k != "handler"}
+            for t in tools
+        ], default=str))
+    images = 0
+    for m in messages:
+        chars += _message_chars(m)
+        images += len(m.images)
+    return max(1, chars // 4 + images * 1000)
+
+
+def format_token_count(tokens: int, exact: bool = False) -> str:
+    prefix = "" if exact else "~"
+    if tokens >= 1000:
+        return f"{prefix}{tokens / 1000:.1f}k tok"
+    return f"{prefix}{tokens} tok"
+
+
+# Context-budget defaults for HTTP providers. High enough for 128k-token
+# reasoning models while still preventing runaway multi-megabyte histories
+# and stale viewport screenshots from accumulating across turns.
+MAX_CONTEXT_CHARS = 320_000
 MAX_CONTEXT_IMAGES = 2
 _OLD_TOOL_STUB = "[earlier tool output omitted to save context — re-read if needed]"
 _OLD_IMAGE_STUB = "[earlier image omitted to save context]"
@@ -188,14 +219,20 @@ def _message_chars(m: ChatMessage) -> int:
     return total
 
 
+def _is_synthetic_image_msg(messages: list[ChatMessage], idx: int) -> bool:
+    m = messages[idx]
+    if m.role != "user":
+        return False
+    if m.synthetic:
+        return True
+    return bool(m.images and not m.text and idx > 0 and messages[idx - 1].role == "tool")
+
+
 def _active_turn_start(messages: list[ChatMessage]) -> int:
     """Index of the latest user message that started a turn (not a synthetic
     image-delivery user message immediately following a tool result)."""
     for i in range(len(messages) - 1, -1, -1):
-        m = messages[i]
-        if m.role == "user":
-            if m.images and not m.text and i > 0 and messages[i - 1].role == "tool":
-                continue
+        if messages[i].role == "user" and not _is_synthetic_image_msg(messages, i):
             return i
     return 0
 
@@ -212,6 +249,7 @@ def trim_messages_for_context(
             role=m.role, text=m.text, tool_calls=list(m.tool_calls),
             tool_call_id=m.tool_call_id, tool_name=m.tool_name,
             images=list(m.images), reasoning=m.reasoning,
+            synthetic=m.synthetic,
         )
         for m in messages
     ]
@@ -247,21 +285,35 @@ def trim_messages_for_context(
         # Advance to the next user turn boundary (or active_start).
         next_turn = active_start
         for j in range(1, active_start):
-            if out[j].role == "user" and not (
-                out[j].images and not out[j].text and out[j - 1].role == "tool"
-            ):
+            if out[j].role == "user" and not _is_synthetic_image_msg(out, j):
                 next_turn = j
                 break
         out = out[next_turn:]
         active_start -= next_turn
 
-    # 4. If even the active turn alone is still over budget, trim oversized
-    # tool outputs from earlier rounds inside it (preserving message pairing).
+    # 4. If even the active turn alone is still over budget, drop reasoning
+    # from *earlier* tool rounds first (keeping the most recent tool round's
+    # reasoning and outputs completely intact).
+    last_tc_idx = -1
+    for i in range(len(out) - 1, -1, -1):
+        if out[i].role == "assistant" and out[i].tool_calls:
+            last_tc_idx = i
+            break
     if sum(_message_chars(x) for x in out) > max_chars:
-        for m in out:
+        for i, m in enumerate(out):
             if sum(_message_chars(x) for x in out) <= max_chars:
                 break
-            if m.role == "tool" and len(m.text) > 8_000:
+            if m.role == "assistant" and m.reasoning and (last_tc_idx < 0 or i < last_tc_idx):
+                m.reasoning = ""
+
+    # 5. Last resort: trim oversized tool outputs from *earlier* rounds only;
+    # never truncate the most recent tool round's results (the model just
+    # asked for them).
+    if sum(_message_chars(x) for x in out) > max_chars:
+        for i, m in enumerate(out):
+            if sum(_message_chars(x) for x in out) <= max_chars:
+                break
+            if m.role == "tool" and (last_tc_idx < 0 or i < last_tc_idx) and len(m.text) > 8_000:
                 m.text = (
                     m.text[:8_000]
                     + "\n... [output truncated to fit context budget]"
@@ -339,6 +391,11 @@ def _parse_openai_sse_lines(lines: Iterable[str]) -> Iterator[StreamEvent]:
             chunk = json.loads(payload)
         except json.JSONDecodeError:
             continue
+        usage = chunk.get("usage")
+        if isinstance(usage, dict) and (
+            usage.get("total_tokens") or usage.get("prompt_tokens")
+        ):
+            yield StreamEvent(kind="usage", usage=usage)
         for choice in chunk.get("choices", []):
             delta = choice.get("delta") or {}
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
@@ -469,7 +526,14 @@ def _parse_anthropic_sse_lines(lines: Iterable[str]) -> Iterator[StreamEvent]:
                 slot = acc.get(ev.get("index", 0))
                 if slot is not None and delta.get("partial_json"):
                     slot["json_parts"].append(delta["partial_json"])
+        elif etype == "message_start":
+            usage = (ev.get("message") or {}).get("usage")
+            if isinstance(usage, dict) and usage.get("input_tokens"):
+                yield StreamEvent(kind="usage", usage=usage)
         elif etype == "message_delta":
+            usage = ev.get("usage")
+            if isinstance(usage, dict) and usage.get("output_tokens"):
+                yield StreamEvent(kind="usage", usage=usage)
             if ((ev.get("delta") or {}).get("stop_reason") == "tool_use") and acc:
                 yield StreamEvent(kind="tool_calls", tool_calls=_finish(acc))
                 acc = {}
