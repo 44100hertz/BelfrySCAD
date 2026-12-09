@@ -26,7 +26,7 @@ from PySide6.QtWidgets import (
 
 from belfryscad.window.ai_providers import (
     PRESETS, PROVIDERS, ChatMessage, ToolCall, base_url_key, model_key,
-    preset_for,
+    preset_for, trim_messages_for_context,
 )
 from belfryscad.window.ai_cli import ClaudeCliSession, find_claude_cli
 from belfryscad.window.ai_copilot_cli import CopilotCliSession, find_copilot_cli
@@ -106,6 +106,7 @@ class _AIWorker(QObject):
     asks for -- on a background thread."""
 
     text_delta = Signal(str)
+    reasoning_delta = Signal(str)
     thinking = Signal()              # waiting on the model, nothing to show yet
     tool_started = Signal(str)       # tool name; the pane maps it to a phrase
     proposal_ready = Signal(object)  # Proposal
@@ -152,15 +153,20 @@ class _AIWorker(QObject):
             if self._cancel.is_set():
                 return
             assistant_text = ""
+            assistant_reasoning = ""
             pending: list[ToolCall] = []
             self.thinking.emit()
+            wire_messages = trim_messages_for_context(self._messages)
             for ev in stream(self._base_url, self._api_key, self._model,
-                             self._messages, TOOLS, SYSTEM_PROMPT, self._cancel):
+                             wire_messages, TOOLS, SYSTEM_PROMPT, self._cancel):
                 if self._cancel.is_set():
                     return
                 if ev.kind == "text_delta":
                     assistant_text += ev.text
                     self.text_delta.emit(ev.text)
+                elif ev.kind == "reasoning_delta":
+                    assistant_reasoning += ev.text
+                    self.reasoning_delta.emit(ev.text)
                 elif ev.kind == "tool_calls":
                     pending.extend(ev.tool_calls)
                 elif ev.kind == "error":
@@ -171,7 +177,8 @@ class _AIWorker(QObject):
                 return
 
             self._messages.append(ChatMessage(
-                role="assistant", text=assistant_text, tool_calls=pending))
+                role="assistant", text=assistant_text,
+                reasoning=assistant_reasoning, tool_calls=pending))
             for call in pending:
                 if self._cancel.is_set():
                     return
@@ -599,6 +606,7 @@ class AIChatPane(QWidget):
         self._status_timer.timeout.connect(self._tick_status)
         self._status_text = ""
         self._status_started = 0.0
+        self._reasoning_chars = 0
 
         # Review bar: hidden until the model proposes something.
         self._review_bar = QWidget()
@@ -894,6 +902,7 @@ class AIChatPane(QWidget):
         thread = QThread()
         worker.moveToThread(thread)
         worker.text_delta.connect(self._on_text_delta, Qt.ConnectionType.QueuedConnection)
+        worker.reasoning_delta.connect(self._on_reasoning_delta, Qt.ConnectionType.QueuedConnection)
         worker.thinking.connect(self._on_thinking, Qt.ConnectionType.QueuedConnection)
         worker.tool_started.connect(self._on_tool_started, Qt.ConnectionType.QueuedConnection)
         worker.proposal_ready.connect(self._on_proposal, Qt.ConnectionType.QueuedConnection)
@@ -998,6 +1007,7 @@ class AIChatPane(QWidget):
         hide it entirely when None."""
         if text is None:
             self._status_timer.stop()
+            self._reasoning_chars = 0
             self._status.hide()
             return
         self._status_text = text
@@ -1008,9 +1018,19 @@ class AIChatPane(QWidget):
 
     def _tick_status(self):
         elapsed = int(time.monotonic() - self._status_started)
-        self._status.setText(f"{self._status_text}… {elapsed}s")
+        if self._reasoning_chars and self._status_text == "Thinking":
+            self._status.setText(
+                f"Thinking ({self._reasoning_chars:,} chars)… {elapsed}s")
+        else:
+            self._status.setText(f"{self._status_text}… {elapsed}s")
 
     # -- worker signal handlers --------------------------------------------
+
+    @Slot(str)
+    def _on_reasoning_delta(self, text: str):
+        self._reasoning_chars += len(text)
+        if self._awaiting_first_token:
+            self._tick_status()
 
     @Slot(str)
     def _on_text_delta(self, text: str):
@@ -1032,6 +1052,7 @@ class AIChatPane(QWidget):
     @Slot()
     def _on_thinking(self):
         self._awaiting_first_token = True
+        self._reasoning_chars = 0
         self._set_status("Thinking")
 
     def _on_worker_followup(self, followup):

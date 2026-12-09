@@ -35,6 +35,10 @@ MODE_LABELS = {MODE_PLAN: "Plan", MODE_MANUAL: "Manual",
 
 _MAX_LIBRARY_FILES = 500
 _MAX_FILE_BYTES = 400_000
+# A single BOSL2 library file runs 240-330 KB, which would blow out a 64k-token
+# context window on its own. Cap each read call and let the model request a
+# line range when it needs a specific section.
+_MAX_READ_CHARS = 32_000
 # A search that matches half of BOSL2 is a search worth narrowing, and the
 # whole point of the tool is to cost less than reading the file.
 _MAX_SEARCH_RESULTS = 200
@@ -48,14 +52,16 @@ You have tools to list and read the user's installed OpenSCAD libraries \
 (read-only), to list and read the scripts they currently have open, and to \
 propose edits to those scripts or propose entirely new ones.
 
-You cannot write to any file directly. propose_script_edit and \
-propose_new_script queue a change for the user to review as a diff and \
-accept or reject themselves. After calling one, tell the user what you \
-proposed and why -- do not claim the change has been applied, and do not \
-ask them to confirm again; the review UI already does that.
+You cannot write to any file directly. In Manual mode, the propose_* tools \
+queue a change for the user to review as a diff and accept or reject \
+themselves; in Accept Edits or Auto mode, they apply straight away -- the \
+tool result tells you which happened. After calling one, tell the user what \
+you changed or proposed and why; in Manual mode, do not claim the change has \
+been applied, and do not ask them to confirm again (the review UI already \
+does that).
 
-You can only read and write .scad files. Requests involving any other file \
-type must be declined.
+You can only read and edit .scad files (and .scadtest suites via the test \
+tools). Requests involving any other file type must be declined.
 
 When a render fails or looks wrong, read_console shows the errors, warnings and echo() output it produced -- usually naming the problem and its line number.
 
@@ -209,8 +215,8 @@ class AIToolContext:
     # file tools may read. Opening a file is what makes its folder legible.
     project_dirs: Callable[[], "list[Path]"] | None = None
     # Where the last profiled render spent its time, as text. Empty when
-    # nothing has been profiled -- that render is explicitly chosen by the
-    # user, so the model cannot cause one.
+    # nothing has been profiled yet (via render(profile=true) or Design >
+    # Render with Profiling).
     profile_report: Callable[[], str] | None = None
     # Issues one debugger command and blocks until the session next comes
     # to rest -- a pause, an error, or the end of the run. The session is
@@ -260,7 +266,74 @@ def list_library_files(ctx: AIToolContext) -> str:
     return out
 
 
-def read_library_file(ctx: AIToolContext, path: str) -> str:
+def _slice_file_text(
+    text: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+    hint: str = "",
+) -> str:
+    """Optionally slice `text` to a 1-based inclusive line range and cap at
+    _MAX_READ_CHARS so one huge file read cannot blow out the context window."""
+    if start_line is None and end_line is None and len(text) <= _MAX_READ_CHARS:
+        return text
+
+    lines = text.splitlines(keepends=True)
+    total = len(lines)
+    if start_line is not None:
+        try:
+            start = int(start_line)
+        except (TypeError, ValueError):
+            return f"Error: start_line must be an integer; got {start_line!r}."
+        if start < 1:
+            return "Error: start_line must be >= 1."
+    else:
+        start = 1
+
+    if end_line is not None:
+        try:
+            end = int(end_line)
+        except (TypeError, ValueError):
+            return f"Error: end_line must be an integer; got {end_line!r}."
+        if end < start:
+            return f"Error: end_line ({end}) must be >= start_line ({start})."
+    else:
+        end = total
+
+    if start > total and total > 0:
+        return f"Error: start_line ({start}) is past the end of the file ({total} lines)."
+
+    selected = lines[start - 1 : end]
+    out_parts: list[str] = []
+    used = 0
+    last_line = start - 1
+    truncated = False
+    for offset, line in enumerate(selected):
+        if used + len(line) > _MAX_READ_CHARS:
+            if not out_parts:
+                out_parts.append(line[:_MAX_READ_CHARS])
+                last_line = start + offset
+            truncated = True
+            break
+        out_parts.append(line)
+        used += len(line)
+        last_line = start + offset
+
+    body = "".join(out_parts)
+    if truncated:
+        body += (
+            f"\n... [truncated at line {last_line} of {total} "
+            f"({len(text):,} chars total); pass start_line/end_line to read "
+            f"a specific section{hint}]"
+        )
+    return body
+
+
+def read_library_file(
+    ctx: AIToolContext,
+    path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
     if not _is_scad(path):
         return "Error: only .scad files can be read."
     full = ctx.library_dir / path
@@ -272,7 +345,11 @@ def read_library_file(ctx: AIToolContext, path: str) -> str:
     if len(data) > _MAX_FILE_BYTES:
         return (f"Error: {path} is too large to read "
                 f"({len(data)} bytes, limit {_MAX_FILE_BYTES}).")
-    return data.decode("utf-8", errors="replace")
+    text = data.decode("utf-8", errors="replace")
+    return _slice_file_text(
+        text, start_line, end_line,
+        hint=", or use search_library to locate what you need",
+    )
 
 
 def search_library(ctx: AIToolContext, pattern: str, path: str = "",
@@ -411,7 +488,12 @@ def list_project_files(ctx: AIToolContext) -> str:
     return "\n".join(out)
 
 
-def read_project_file(ctx: AIToolContext, path: str) -> str:
+def read_project_file(
+    ctx: AIToolContext,
+    path: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
     """Read a .scad file next to one of the open scripts -- the sibling a
     script includes, which is neither open in a tab nor in the libraries."""
     full, err = _resolve_project_path(ctx, path)
@@ -425,7 +507,9 @@ def read_project_file(ctx: AIToolContext, path: str) -> str:
         return (f"Error: {path} is too large to read "
                 f"({len(data)} bytes, limit {_MAX_FILE_BYTES}).")
     text = data.decode("utf-8", errors="replace")
-    return text if text.strip() else f"({path} is empty)"
+    if not text.strip():
+        return f"({path} is empty)"
+    return _slice_file_text(text, start_line, end_line)
 
 
 def open_tabs(ctx: AIToolContext) -> list[TabSnapshot]:
@@ -467,6 +551,13 @@ def _diff(old: str, new: str, name: str) -> str:
 
 _PROPOSED = ("Change proposed to the user for review. Do not tell them it "
              "has been applied, and do not ask them to confirm it again.")
+
+_APPLIED = ("Change applied immediately (auto-accept mode). A render will "
+            "run automatically if this modified an open script.")
+
+
+def _proposal_result(ctx: AIToolContext) -> str:
+    return _APPLIED if ctx.mode in (MODE_ACCEPT, MODE_AUTO) else _PROPOSED
 
 
 _PLAN_REFUSAL = ("Error: you are in Plan mode, so no changes can be made "
@@ -537,7 +628,7 @@ def propose_script_edit(ctx: AIToolContext, id: int, new_content: str,
             kind="edit", summary=summary, new_content=new_content,
             diff_text=diff_text, tab_id=id, filename=tab.name,
         ))
-    return _PROPOSED
+    return _proposal_result(ctx)
 
 
 def propose_script_replace(ctx: AIToolContext, id: int, old_text: str,
@@ -574,7 +665,7 @@ def propose_script_replace(ctx: AIToolContext, id: int, old_text: str,
             diff_text=_diff(tab.text, new_content, tab.name), tab_id=id,
             filename=tab.name, anchor=old_text, replacement=new_text,
         ))
-    return _PROPOSED
+    return _proposal_result(ctx)
 
 
 def _customizer():
@@ -688,7 +779,7 @@ def propose_parameter_change(ctx: AIToolContext, id: int, changes: dict,
             diff_text=_diff(tab.text, new_content, tab.name), tab_id=id,
             filename=tab.name, param_changes=dict(changes),
         ))
-    return _PROPOSED
+    return _proposal_result(ctx)
 
 
 def propose_new_script(ctx: AIToolContext, filename: str, content: str,
@@ -705,7 +796,7 @@ def propose_new_script(ctx: AIToolContext, filename: str, content: str,
             kind="new_file", summary=summary, new_content=content,
             diff_text=diff_text, filename=filename,
         ))
-    return _PROPOSED
+    return _proposal_result(ctx)
 
 
 def image_to_png(image, max_px: int = 1024) -> bytes | None:
@@ -1163,12 +1254,20 @@ TOOLS: list[dict] = [
     },
     {
         "name": "read_library_file",
-        "description": ("Read one .scad file from the installed OpenSCAD "
-                        "libraries. Path is relative to the library root, as "
-                        "returned by list_library_files."),
+        "description": ("Read one .scad file (or a line range of it) from the "
+                        "installed OpenSCAD libraries. Path is relative to "
+                        "the library root, as returned by list_library_files. "
+                        "Large files are truncated; pass start_line/end_line "
+                        "after search_library to read just the lines you need."),
         "json_schema": {
             "type": "object",
-            "properties": {"path": {"type": "string"}},
+            "properties": {
+                "path": {"type": "string"},
+                "start_line": {"type": "integer",
+                               "description": "1-based first line to read. Optional."},
+                "end_line": {"type": "integer",
+                             "description": "1-based last line to read (inclusive). Optional."},
+            },
             "required": ["path"],
         },
         "handler": read_library_file,
@@ -1239,10 +1338,10 @@ TOOLS: list[dict] = [
     {
         "name": "read_project_file",
         "description": (
-            "Read a .scad file from the folder of one of the open scripts. "
-            "Pass the path as an include statement writes it, relative to "
-            "the script's own folder. Only that folder tree is readable, "
-            "and only .scad files."),
+            "Read a .scad file (or a line range of it) from the folder of one "
+            "of the open scripts. Pass the path as an include statement writes "
+            "it, relative to the script's own folder. Only that folder tree is "
+            "readable, and only .scad files."),
         "json_schema": {
             "type": "object",
             "properties": {
@@ -1250,6 +1349,10 @@ TOOLS: list[dict] = [
                          "description": ("Relative to an open script's "
                                          "folder, e.g. common.scad or "
                                          "parts/bracket.scad.")},
+                "start_line": {"type": "integer",
+                               "description": "1-based first line to read. Optional."},
+                "end_line": {"type": "integer",
+                             "description": "1-based last line to read (inclusive). Optional."},
             },
             "required": ["path"],
         },
@@ -1526,9 +1629,10 @@ TOOLS: list[dict] = [
         "description": (
             "Where the last profiled render spent its time: the call tree "
             "and the slowest call sites, with file and line. Use it when the "
-            "question is why a model is slow. Only available after the user "
-            "runs Design > Render with Profiling -- an ordinary render is "
-            "not instrumented, and you cannot start a profiled one."),
+            "question is why a model is slow. Only available after a profiled "
+            "render -- start one with render(profile=true) followed by "
+            'schedule_followup(when="render"), or after the user runs '
+            "Design > Render with Profiling."),
         "json_schema": {"type": "object", "properties": {}, "required": []},
         "handler": read_profile,
     },
@@ -1625,7 +1729,9 @@ TOOLS: list[dict] = [
         "description": (
             "Ask the user a question they must answer before you can do the "
             "right thing, offering the choices you would otherwise guess "
-            "between. Blocks until they answer or dismiss it.\n\n"
+            "between. Returns immediately after showing the dialog; stop your "
+            "turn and wait -- the user's answer will arrive as the next "
+            "message.\n\n"
             "Use it when the answer changes what you build and you cannot "
             "settle it from the script, the geometry or the conversation -- "
             "not to confirm something you already have good reason to "
@@ -1645,7 +1751,8 @@ TOOLS: list[dict] = [
                 "questions": {
                     "type": "array",
                     "description": (f"1 to {MAX_ASK_QUESTIONS} questions, "
-                                    "asked together on one page."),
+                                    "asked together in one dialog (one tab "
+                                    "per question)."),
                     "items": {
                         "type": "object",
                         "properties": {
