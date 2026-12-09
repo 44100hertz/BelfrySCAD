@@ -477,6 +477,21 @@ class TestBoundedFileReads:
         assert "start_line/end_line" in out
         assert len(out) < len(content)
 
+    def test_read_project_file_prefers_live_unsaved_open_tab(self, tmp_path):
+        from belfryscad.window.ai_tools import read_project_file
+        disk_file = tmp_path / "tub.scad"
+        disk_file.write_text("// old S-shaped port on disk\n")
+        tab = TabSnapshot(2, "tub.scad*", str(disk_file), True,
+                          "// new U-shaped port in unsaved buffer\n")
+        ctx = _ctx(tmp_path, tabs=[tab])
+        out = read_project_file(ctx, "tub.scad")
+        assert "new U-shaped port" in out
+        assert "old S-shaped port" not in out
+
+    def test_read_open_script_line_range(self, tmp_path):
+        tab = TabSnapshot(1, "a.scad", None, True, "l1\nl2\nl3\nl4\n")
+        assert read_open_script(_ctx(tmp_path, [tab]), 1, start_line=2, end_line=3) == "l2\nl3\n"
+
 
 class TestPromptAndToolConsistency:
     def test_proposal_result_reflects_mode(self, tmp_path):
@@ -501,3 +516,77 @@ class TestPromptAndToolConsistency:
         ask_desc = by_name["ask_user"]["description"]
         assert "Blocks until" not in ask_desc
         assert "Returns immediately" in ask_desc
+
+
+class TestRenderErrorGuard:
+    """When a render fails with a parse or eval error, the GUI keeps the
+    previous valid mesh visible for the user, but AI inspection tools must
+    refuse to return stale geometry or images."""
+
+    def test_describe_geometry_reports_render_error(self, tmp_path):
+        ctx = AIToolContext(
+            library_dir=tmp_path,
+            geometry_summary="Rendered model: 1 solid part(s).",
+            render_error="Parse error: syntax error at line 12, column 5",
+        )
+        out = describe_geometry(ctx)
+        assert out.startswith("Error: the last render failed")
+        assert "line 12, column 5" in out
+        assert "1 solid part" not in out
+
+    def test_check_geometry_reports_render_error(self, tmp_path):
+        called = []
+        ctx = AIToolContext(
+            library_dir=tmp_path,
+            geometry_summary="Rendered model: 1 solid part(s).",
+            render_error="Eval error: undefined variable x",
+            check_geometry=lambda: (called.append(1) or "1 part(s) checked, 0 unsound."),
+        )
+        from belfryscad.window.ai_tools import check_geometry
+        out = check_geometry(ctx)
+        assert out.startswith("Error: the last render failed")
+        assert "undefined variable x" in out
+        assert called == []
+
+    def test_view_viewport_reports_render_error(self, tmp_path):
+        ctx = AIToolContext(
+            library_dir=tmp_path,
+            viewport_png=b"\x89PNG\r\n\x1a\nfake",
+            render_error="Parse error: unexpected ';'",
+        )
+        out = view_viewport(ctx)
+        assert isinstance(out, str)
+        assert out.startswith("Error: the last render failed")
+        assert "unexpected ';'" in out
+
+
+class TestDescribeViewOrientation:
+    def test_front_view_basis(self):
+        from belfryscad.window.ai_tools import describe_view_orientation
+        cap = describe_view_orientation("front", 270.0, 0.0, {"projection": "orthographic"})
+        assert "Front view" in cap
+        assert "camera on -Y looking toward +Y" in cap
+        assert "screen right = +X, screen up = +Z" in cap
+        assert "orthographic" in cap
+
+    def test_right_and_left_views(self):
+        from belfryscad.window.ai_tools import describe_view_orientation
+        right = describe_view_orientation("right", 0.0, 0.0)
+        assert "camera on +X looking toward -X" in right
+        assert "screen right = +Y, screen up = +Z" in right
+
+        left = describe_view_orientation("left", 180.0, 0.0)
+        assert "camera on -X looking toward +X" in left
+        assert "screen right = -Y, screen up = +Z" in left
+
+    def test_top_view_basis(self):
+        from belfryscad.window.ai_tools import describe_view_orientation
+        top = describe_view_orientation("top", 270.0, 89.9999)
+        assert "camera on +Z looking toward -Z" in top
+        assert "screen right = +X, screen up = +Y" in top
+
+    def test_back_view_basis(self):
+        from belfryscad.window.ai_tools import describe_view_orientation
+        back = describe_view_orientation("back", 90.0, 0.0)
+        assert "camera on +Y looking toward -Y" in back
+        assert "screen right = -X, screen up = +Z" in back

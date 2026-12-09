@@ -25,11 +25,13 @@ from PySide6.QtWidgets import (
 )
 
 from belfryscad.window.ai_providers import (
-    PRESETS, PROVIDERS, ChatMessage, ToolCall, base_url_key, model_key,
-    preset_for, trim_messages_for_context,
+    PRESETS, PROVIDERS, ChatMessage, ToolCall, base_url_key,
+    estimate_context_tokens, format_token_count, model_key, preset_for,
+    trim_messages_for_context,
 )
 from belfryscad.window.ai_cli import ClaudeCliSession, find_claude_cli
 from belfryscad.window.ai_copilot_cli import CopilotCliSession, find_copilot_cli
+from belfryscad.window.ai_log import AISessionLogger
 from belfryscad.window.ai_mcp import McpToolServer
 from belfryscad.window.ai_secrets import get_api_key
 from belfryscad.window.ai_tools import (
@@ -101,14 +103,71 @@ _RENDER_WAIT_TIMEOUT = 900
 _RENDER_SETTLE_DELAY = 5
 
 
+def _format_tool_call_note(name: str, arguments: dict | None) -> str:
+    """Compact one-line summary of a tool call for the transcript log."""
+    if not arguments:
+        return f"{name}()"
+    parts = []
+    for k, v in arguments.items():
+        if isinstance(v, str):
+            val = v.replace("\n", " ")
+            if len(val) > 32:
+                val = val[:32] + "…"
+            parts.append(f"{k}={val!r}")
+        else:
+            s = repr(v)
+            if len(s) > 32:
+                s = s[:32] + "…"
+            parts.append(f"{k}={s}")
+        if len(parts) >= 4:
+            if len(arguments) > 4:
+                parts.append("…")
+            break
+    return f"{name}({', '.join(parts)})"
+
+
+class _ProposalGate:
+    """Blocks _AIWorker in Manual mode until every proposal queued in the
+    current tool round has been accepted or rejected (or canceled)."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._pending: set[int] = set()
+        self._outcomes: dict[int, str] = {}
+
+    def track(self, proposal: Proposal):
+        with self._cond:
+            self._pending.add(id(proposal))
+
+    def resolve(self, proposal: Proposal, choice: str):
+        with self._cond:
+            pid = id(proposal)
+            self._outcomes[pid] = choice
+            self._pending.discard(pid)
+            if not self._pending:
+                self._cond.notify_all()
+
+    def wake(self):
+        with self._cond:
+            self._cond.notify_all()
+
+    def wait_all(self, cancel: threading.Event) -> dict[int, str]:
+        with self._cond:
+            while self._pending and not cancel.is_set():
+                self._cond.wait(timeout=0.1)
+            return dict(self._outcomes)
+
+
 class _AIWorker(QObject):
     """Runs one user turn -- including as many tool round trips as the model
     asks for -- on a background thread."""
 
     text_delta = Signal(str)
     reasoning_delta = Signal(str)
+    context_updated = Signal(int, bool)  # (tokens, exact)
     thinking = Signal()              # waiting on the model, nothing to show yet
-    tool_started = Signal(str)       # tool name; the pane maps it to a phrase
+    waiting_for_review = Signal(bool)    # paused waiting for user Accept/Reject
+    tool_started = Signal(str, str)  # (tool name, compact call summary)
     proposal_ready = Signal(object)  # Proposal
     followup_ready = Signal(object)  # Followup, or None to cancel
     errored = Signal(str)
@@ -117,7 +176,9 @@ class _AIWorker(QObject):
     def __init__(self, provider: str, base_url: str, api_key: str, model: str,
                  messages: list[ChatMessage], ctx: AIToolContext,
                  cancel: threading.Event, cli_session=None, user_text: str = "",
-                 images: "list[tuple[str, str]] | None" = None):
+                 images: "list[tuple[str, str]] | None" = None,
+                 logger: AISessionLogger | None = None,
+                 proposal_gate: _ProposalGate | None = None):
         super().__init__()
         self._provider = provider
         self._base_url = base_url
@@ -134,6 +195,8 @@ class _AIWorker(QObject):
         # Only the CLI transports need these separately; the HTTP path reads
         # them off the ChatMessage it was handed.
         self._images = list(images or [])
+        self._logger = logger
+        self._proposal_gate = proposal_gate
 
     @Slot()
     def run(self):
@@ -157,21 +220,60 @@ class _AIWorker(QObject):
             pending: list[ToolCall] = []
             self.thinking.emit()
             wire_messages = trim_messages_for_context(self._messages)
+            base_tokens = estimate_context_tokens(wire_messages, SYSTEM_PROMPT, TOOLS)
+            self.context_updated.emit(base_tokens, False)
+            streamed_chars = 0
+            last_reported_chars = 0
+            anth_input_tokens = 0
+            round_usage: dict | None = None
             for ev in stream(self._base_url, self._api_key, self._model,
                              wire_messages, TOOLS, SYSTEM_PROMPT, self._cancel):
                 if self._cancel.is_set():
                     return
                 if ev.kind == "text_delta":
                     assistant_text += ev.text
+                    streamed_chars += len(ev.text)
                     self.text_delta.emit(ev.text)
+                    if streamed_chars - last_reported_chars >= 200:
+                        last_reported_chars = streamed_chars
+                        self.context_updated.emit(base_tokens + streamed_chars // 4, False)
                 elif ev.kind == "reasoning_delta":
                     assistant_reasoning += ev.text
+                    streamed_chars += len(ev.text)
                     self.reasoning_delta.emit(ev.text)
+                    if streamed_chars - last_reported_chars >= 200:
+                        last_reported_chars = streamed_chars
+                        self.context_updated.emit(base_tokens + streamed_chars // 4, False)
+                elif ev.kind == "usage" and ev.usage:
+                    round_usage = ev.usage
+                    u = ev.usage
+                    if u.get("total_tokens"):
+                        self.context_updated.emit(int(u["total_tokens"]), True)
+                    elif u.get("prompt_tokens"):
+                        total = int(u["prompt_tokens"]) + int(u.get("completion_tokens") or 0)
+                        self.context_updated.emit(total, True)
+                    elif u.get("input_tokens"):
+                        anth_input_tokens = int(u["input_tokens"])
+                        self.context_updated.emit(anth_input_tokens, True)
+                    elif u.get("output_tokens") and anth_input_tokens:
+                        self.context_updated.emit(anth_input_tokens + int(u["output_tokens"]), True)
                 elif ev.kind == "tool_calls":
                     pending.extend(ev.tool_calls)
                 elif ev.kind == "error":
                     self.errored.emit(ev.error or "unknown error")
                     return
+
+            if self._logger is not None:
+                self._logger.log(
+                    "assistant_round",
+                    round=_round,
+                    text=assistant_text,
+                    reasoning=assistant_reasoning,
+                    tool_calls=[{"id": c.id, "name": c.name, "arguments": c.arguments}
+                                for c in pending],
+                    usage=round_usage,
+                    estimated_tokens=base_tokens + streamed_chars // 4,
+                )
 
             if not pending:
                 return
@@ -179,25 +281,89 @@ class _AIWorker(QObject):
             self._messages.append(ChatMessage(
                 role="assistant", text=assistant_text,
                 reasoning=assistant_reasoning, tool_calls=pending))
+            # Neither chat protocol allows images inside a tool result, AND
+            # OpenAI requires all role="tool" messages for an assistant turn
+            # to be contiguous before any following role="user" message.
+            # Collect images across the round and attach them together once
+            # every tool call in this round has been answered.
+            pending_images: list[tuple[str, str, str]] = []
+            round_proposals: list[tuple[Proposal, ChatMessage]] = []
+            orig_on_proposal = self._ctx.on_proposal
             for call in pending:
                 if self._cancel.is_set():
                     return
-                self.tool_started.emit(call.name)
-                result = run_tool(self._ctx, call.name, call.arguments)
+                summary = _format_tool_call_note(call.name, call.arguments)
+                self.tool_started.emit(call.name, summary)
+                if self._logger is not None:
+                    self._logger.log("tool_call", name=call.name,
+                                     call_id=call.id, arguments=call.arguments)
+                call_proposals: list[Proposal] = []
+                if self._ctx.mode == MODE_MANUAL and self._proposal_gate is not None:
+                    def _track_and_forward(prop: Proposal, _orig=orig_on_proposal,
+                                           _bag=call_proposals):
+                        self._proposal_gate.track(prop)
+                        _bag.append(prop)
+                        if _orig is not None:
+                            _orig(prop)
+                    self._ctx.on_proposal = _track_and_forward
+                try:
+                    result = run_tool(self._ctx, call.name, call.arguments)
+                finally:
+                    self._ctx.on_proposal = orig_on_proposal
+                if self._logger is not None:
+                    self._logger.log_tool_result(call.name, call.id, result)
                 if isinstance(result, ToolImage):
-                    # Neither protocol accepts an image *inside* a tool
-                    # result, so acknowledge the call as text and deliver
-                    # the picture as the following user message.
+                    idx = len(pending_images) + 1
+                    pending_images.append((result.caption, result.data_b64, result.mime))
                     self._messages.append(ChatMessage(
-                        role="tool", text=f"{result.caption} (image attached below)",
+                        role="tool",
+                        text=f"{result.caption} (see attached image #{idx} below)",
                         tool_call_id=call.id, tool_name=call.name))
-                    self._messages.append(ChatMessage(
-                        role="user", text="",
-                        images=[(result.data_b64, result.mime)]))
                 else:
-                    self._messages.append(ChatMessage(
+                    tool_msg = ChatMessage(
                         role="tool", text=result,
-                        tool_call_id=call.id, tool_name=call.name))
+                        tool_call_id=call.id, tool_name=call.name)
+                    self._messages.append(tool_msg)
+                    for prop in call_proposals:
+                        round_proposals.append((prop, tool_msg))
+
+            # In Manual mode, pause here until the user accepts or rejects
+            # every proposal from this round so the model never keeps working
+            # against stale un-accepted edits.
+            if round_proposals and self._proposal_gate is not None:
+                self.waiting_for_review.emit(True)
+                outcomes = self._proposal_gate.wait_all(self._cancel)
+                self.waiting_for_review.emit(False)
+                if self._cancel.is_set():
+                    return
+                for prop, tool_msg in round_proposals:
+                    choice = outcomes.get(id(prop))
+                    if self._logger is not None:
+                        self._logger.log("proposal_decision",
+                                         summary=prop.summary, choice=choice)
+                    if choice == "accept":
+                        tool_msg.text = (
+                            "User ACCEPTED this change. It has been applied "
+                            "to the script and a render has started."
+                        )
+                    else:
+                        tool_msg.text = (
+                            "User REJECTED this change. It was NOT applied."
+                        )
+            if pending_images:
+                if len(pending_images) == 1:
+                    label_text = f"Attached viewport image #1: {pending_images[0][0]}"
+                else:
+                    lines = ["Attached viewport images (in order):"]
+                    for idx, (cap, _b64, _mime) in enumerate(pending_images, start=1):
+                        lines.append(f"{idx}. {cap}")
+                    label_text = "\n".join(lines)
+                self._messages.append(ChatMessage(
+                    role="user",
+                    text=label_text,
+                    images=[(b64, mime) for _cap, b64, mime in pending_images],
+                    synthetic=True,
+                ))
         self.errored.emit(
             f"Stopped after {_MAX_TOOL_ROUNDS} tool rounds without finishing.")
 
@@ -213,7 +379,7 @@ class _AIWorker(QObject):
             if ev.kind == "text_delta":
                 self.text_delta.emit(ev.text)
             elif ev.kind == "tool_running":
-                self.tool_started.emit(ev.text)
+                self.tool_started.emit(ev.text, f"{ev.text}()")
             elif ev.kind == "error":
                 self.errored.emit(ev.error or "unknown error")
                 return
@@ -522,6 +688,9 @@ class AIChatPane(QWidget):
     # Emitted when the user sends a message; MainWindow answers by building a
     # fresh AIToolContext on the GUI thread and calling start_turn().
     send_requested = Signal(str)
+    # Emitted when an AI turn starts (True) or finishes (False), so the main
+    # viewport can show a clear working indicator even when this dock is hidden.
+    busy_changed = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -553,6 +722,8 @@ class AIChatPane(QWidget):
         self._followup_timer.timeout.connect(self._tick_followup)
         self._cli_session: ClaudeCliSession | None = None
         self._mcp_server: McpToolServer | None = None
+        self._logger = AISessionLogger()
+        self._proposal_gate: _ProposalGate | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(6, 6, 6, 6)
@@ -593,20 +764,21 @@ class AIChatPane(QWidget):
         self._transcript.setOpenExternalLinks(True)
         layout.addWidget(self._transcript, 1)
 
-        # Live activity line. A local model can sit silent for a minute or
-        # more between a tool call and its first reply token, so without
-        # this the pane looks hung -- and the elapsed count is the only
-        # thing distinguishing "slow" from "stuck".
+        # Live activity line. Clearly legible (not disabled grey) so the user
+        # can tell at a glance that a turn is still running, how long it has
+        # been going since they sent the message, and total context usage.
         self._status = QLabel()
-        self._status.setEnabled(False)   # greyed: it's chrome, not content
+        sf = self._status.font()
+        sf.setBold(True)
+        self._status.setFont(sf)
         self._status.hide()
         layout.addWidget(self._status)
         self._status_timer = QTimer(self)
         self._status_timer.setInterval(1000)
         self._status_timer.timeout.connect(self._tick_status)
         self._status_text = ""
-        self._status_started = 0.0
-        self._reasoning_chars = 0
+        self._context_tokens = 0
+        self._context_exact = False
 
         # Review bar: hidden until the model proposes something.
         self._review_bar = QWidget()
@@ -883,6 +1055,16 @@ class AIChatPane(QWidget):
                 return
 
         images, self._pending_images = getattr(self, "_pending_images", []), []
+        if self._logger.path is None:
+            self._logger.log(
+                "session_start",
+                preset=preset.id,
+                protocol=provider,
+                model=model,
+                base_url=base_url,
+                mode=self.mode(),
+            )
+        self._logger.log("user", text=user_text, image_count=len(images))
         self._messages.append(ChatMessage(role="user", text=user_text, images=images))
         # `images` is used again below, for the CLI transports -- they are
         # handed the turn's text directly and never see self._messages.
@@ -892,18 +1074,22 @@ class AIChatPane(QWidget):
         if self._mcp_server is not None:
             self._mcp_server.context = ctx   # fresh snapshot for CLI tool calls
         self._cancel = threading.Event()
+        self._proposal_gate = _ProposalGate()
         self._set_streaming(True)
         self._inline_open = False  # first delta opens its own line
 
         worker = _AIWorker(provider, base_url, api_key, model,
                            self._messages, ctx, self._cancel,
                            cli_session=cli_session, user_text=user_text,
-                           images=images)
+                           images=images, logger=self._logger,
+                           proposal_gate=self._proposal_gate)
         thread = QThread()
         worker.moveToThread(thread)
         worker.text_delta.connect(self._on_text_delta, Qt.ConnectionType.QueuedConnection)
         worker.reasoning_delta.connect(self._on_reasoning_delta, Qt.ConnectionType.QueuedConnection)
+        worker.context_updated.connect(self._on_context_updated, Qt.ConnectionType.QueuedConnection)
         worker.thinking.connect(self._on_thinking, Qt.ConnectionType.QueuedConnection)
+        worker.waiting_for_review.connect(self._on_waiting_for_review, Qt.ConnectionType.QueuedConnection)
         worker.tool_started.connect(self._on_tool_started, Qt.ConnectionType.QueuedConnection)
         worker.proposal_ready.connect(self._on_proposal, Qt.ConnectionType.QueuedConnection)
         worker.followup_ready.connect(self._on_followup, Qt.ConnectionType.QueuedConnection)
@@ -963,6 +1149,8 @@ class AIChatPane(QWidget):
 
     def _cancel_turn(self):
         self._cancel.set()
+        if self._proposal_gate is not None:
+            self._proposal_gate.wake()
         self._say("(canceled)")
 
     def cancel_turn(self):
@@ -994,6 +1182,7 @@ class AIChatPane(QWidget):
     def _set_streaming(self, on: bool):
         self._streaming = on
         self._send_btn.setText("Stop" if on else "Send")
+        self.busy_changed.emit(on)
         if not on:
             self._set_status(None)
             # Flush an answer that arrived mid-turn. Queued rather than sent
@@ -1003,33 +1192,38 @@ class AIChatPane(QWidget):
                 QTimer.singleShot(0, lambda t=pending: self.submit_user_text(t))
 
     def _set_status(self, text: str | None):
-        """Show `text` (plus a live elapsed count) in the activity line, or
-        hide it entirely when None."""
+        """Show `text` (plus total turn elapsed time and context usage) in the
+        activity line, or hide it entirely when None."""
         if text is None:
             self._status_timer.stop()
-            self._reasoning_chars = 0
             self._status.hide()
             return
         self._status_text = text
-        self._status_started = time.monotonic()
         self._tick_status()
         self._status.show()
         self._status_timer.start()
 
     def _tick_status(self):
-        elapsed = int(time.monotonic() - self._status_started)
-        if self._reasoning_chars and self._status_text == "Thinking":
-            self._status.setText(
-                f"Thinking ({self._reasoning_chars:,} chars)… {elapsed}s")
+        elapsed = (int(time.monotonic() - self._turn_started_at)
+                   if self._turn_started_at else 0)
+        if self._context_tokens > 0:
+            tok = format_token_count(self._context_tokens, exact=self._context_exact)
+            self._status.setText(f"{self._status_text}…  {tok} · {elapsed}s")
         else:
-            self._status.setText(f"{self._status_text}… {elapsed}s")
+            self._status.setText(f"{self._status_text}…  {elapsed}s")
 
     # -- worker signal handlers --------------------------------------------
 
     @Slot(str)
-    def _on_reasoning_delta(self, text: str):
-        self._reasoning_chars += len(text)
+    def _on_reasoning_delta(self, _text: str):
         if self._awaiting_first_token:
+            self._tick_status()
+
+    @Slot(int, bool)
+    def _on_context_updated(self, tokens: int, exact: bool):
+        self._context_tokens = tokens
+        self._context_exact = exact
+        if self._status.isVisible():
             self._tick_status()
 
     @Slot(str)
@@ -1044,16 +1238,24 @@ class AIChatPane(QWidget):
         self._reply_text += text
         self._append_inline(text)
 
-    @Slot(str)
-    def _on_tool_started(self, name: str):
-        self._echo("tool", name)
+    @Slot(str, str)
+    def _on_tool_started(self, name: str, summary: str):
+        self._echo("tool", summary)
+        self._say(f"⚙ {summary}", kind="note")
         self._set_status(_TOOL_ACTIVITY.get(name, "Working"))
 
     @Slot()
     def _on_thinking(self):
         self._awaiting_first_token = True
-        self._reasoning_chars = 0
         self._set_status("Thinking")
+
+    @Slot(bool)
+    def _on_waiting_for_review(self, waiting: bool):
+        if waiting:
+            self._set_status("Waiting for your review")
+            self.busy_changed.emit(False)
+        elif self._streaming:
+            self.busy_changed.emit(True)
 
     def _on_worker_followup(self, followup):
         # Worker thread -- hop to the GUI thread via the signal.
@@ -1174,6 +1376,8 @@ class AIChatPane(QWidget):
     @Slot(object)
     def _on_proposal(self, proposal: Proposal):
         target = proposal.filename or "script"
+        self._logger.log("proposal", kind=proposal.kind,
+                         summary=proposal.summary, filename=target)
         # Echoed here rather than left to the transcript: a proposal is the
         # point at which the model actually did something, and a run
         # watching only stdout would otherwise see it fall silent.
@@ -1183,6 +1387,8 @@ class AIChatPane(QWidget):
             # edit path -- so Undo takes it back like any other change.
             self._say(f"Applied: {proposal.summary} ({target})")
             self.proposal_accepted.emit(proposal)
+            if self._proposal_gate is not None:
+                self._proposal_gate.resolve(proposal, "accept")
             return
         # One transcript line only -- the diff itself goes in the review
         # dialog, not into the conversation.
@@ -1193,6 +1399,7 @@ class AIChatPane(QWidget):
 
     @Slot(str)
     def _on_error(self, message: str):
+        self._logger.log("error", message=message)
         self._echo("error", message)
         self._say(f"Error: {message}")
 
@@ -1205,6 +1412,11 @@ class AIChatPane(QWidget):
                 pass               # take the conversation down
 
     def _on_done(self):
+        self._logger.log(
+            "turn_done",
+            elapsed_s=round(time.monotonic() - self._turn_started_at, 2),
+            reply_chars=len(self._reply_text),
+        )
         self._echo("assistant", self._reply_text)
         if self._reply_text:
             self._messages.append(
@@ -1275,6 +1487,8 @@ class AIChatPane(QWidget):
         else:
             self.proposal_rejected.emit(dlg.proposal)
             self._say(f"Rejected: {dlg.proposal.summary}")
+        if self._proposal_gate is not None:
+            self._proposal_gate.resolve(dlg.proposal, choice)
         self._refresh_review_bar()
         self._show_review_dialog()   # next queued proposal, if any
 
@@ -1285,6 +1499,8 @@ class AIChatPane(QWidget):
             "ai/activeProvider", self._provider.currentData())
 
     def _clear_conversation(self):
+        if self._streaming:
+            self._cancel_turn()
         if self._review_dialog is not None:
             self._review_dialog.close()   # its finished handler clears the ref
         # The CLI holds the conversation, so clearing here means ending it.
@@ -1293,6 +1509,9 @@ class AIChatPane(QWidget):
         self._followup_chain = 0
         self._messages.clear()
         self._entries.clear()
+        self._context_tokens = 0
+        self._context_exact = False
+        self._logger.reset()
         self._reply_text = ""
         self._pending.clear()
         self._refresh_review_bar()

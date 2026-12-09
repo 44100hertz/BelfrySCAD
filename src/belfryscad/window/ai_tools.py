@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import difflib
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -185,6 +186,11 @@ class AIToolContext:
     # Tail of the console at the start of this turn: render errors,
     # warnings and echo() output.
     console_text: str = ""
+    # Non-empty when the most recent render failed with a parse or eval error.
+    # The viewport keeps the previous valid geometry on screen for the user,
+    # but AI inspection tools refuse to return stale geometry/images until the
+    # error is fixed and re-rendered.
+    render_error: str = ""
     # Shows the ask_user dialog and returns at once -- it does NOT wait for
     # an answer. The answer arrives later as an ordinary user message, and
     # dismissing the dialog cancels the running turn. Returns False if a
@@ -495,10 +501,28 @@ def read_project_file(
     end_line: int | None = None,
 ) -> str:
     """Read a .scad file next to one of the open scripts -- the sibling a
-    script includes, which is neither open in a tab nor in the libraries."""
+    script includes, which is neither open in a tab nor in the libraries.
+
+    If the resolved path is currently open in an editor tab, read the live
+    buffer rather than disk so unsaved edits are never shadowed by stale
+    on-disk contents.
+    """
     full, err = _resolve_project_path(ctx, path)
     if err:
         return err
+    try:
+        resolved = full.resolve()
+    except OSError:
+        resolved = full
+    for tab in open_tabs(ctx):
+        if tab.path:
+            try:
+                if Path(tab.path).resolve() == resolved:
+                    if not tab.text.strip():
+                        return f"({path} is empty)"
+                    return _slice_file_text(tab.text, start_line, end_line)
+            except OSError:
+                continue
     try:
         data = full.read_bytes()
     except OSError as e:
@@ -531,7 +555,12 @@ def _find_tab(ctx: AIToolContext, id: int) -> TabSnapshot | None:
     return next((t for t in open_tabs(ctx) if t.id == id), None)
 
 
-def read_open_script(ctx: AIToolContext, id: int) -> str:
+def read_open_script(
+    ctx: AIToolContext,
+    id: int,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
     tab = _find_tab(ctx, id)
     if tab is None:
         return f"Error: no open script with id {id}."
@@ -539,7 +568,9 @@ def read_open_script(ctx: AIToolContext, id: int) -> str:
         # Said outright: an empty string back from a tool reads as the tool
         # having failed, not as an empty file.
         return f"(script {id} is empty)"
-    return tab.text
+    if start_line is None and end_line is None:
+        return tab.text
+    return _slice_file_text(tab.text, start_line, end_line)
 
 
 def _diff(old: str, new: str, name: str) -> str:
@@ -825,6 +856,74 @@ VIEWS = ("current", "front", "back", "left", "right", "top", "bottom", "iso")
 PROJECTIONS = ("perspective", "orthographic")
 
 
+def _format_axis_dir(vx: float, vy: float, vz: float) -> str:
+    """Format a unit 3D direction vector as human/model-readable world axes
+    like '+X', '-Y', or '+X/-Y/+Z'."""
+    comps = ((vx, "X"), (vy, "Y"), (vz, "Z"))
+    # Cardinal axis match (within ~11 degrees; handles +-89.9999 top/bottom)
+    for val, name in comps:
+        if abs(val) >= 0.98:
+            return f"+{name}" if val > 0 else f"-{name}"
+    parts = [
+        f"+{name}" if val > 0 else f"-{name}"
+        for val, name in sorted(comps, key=lambda c: abs(c[0]), reverse=True)
+        if abs(val) >= 0.25
+    ]
+    return "/".join(parts) if parts else "0"
+
+
+def describe_view_orientation(
+    view: str,
+    az: float,
+    el: float,
+    overrides: dict | None = None,
+) -> str:
+    """Caption naming the view plus the exact world-axis camera basis
+    (where the camera is, which way it looks, and which world axes map to
+    screen-right and screen-up). Matches Camera.eye_position / _natural_up."""
+    ov = overrides or {}
+    az_r = math.radians(az)
+    el_r = math.radians(el)
+    # Direction from target to camera (Camera.eye_position)
+    ex = math.cos(el_r) * math.cos(az_r)
+    ey = math.cos(el_r) * math.sin(az_r)
+    ez = math.sin(el_r)
+    # Forward = -eye_dir
+    fx, fy, fz = -ex, -ey, -ez
+    # Screen up (Camera._natural_up)
+    ux = -math.sin(el_r) * math.cos(az_r)
+    uy = -math.sin(el_r) * math.sin(az_r)
+    uz = math.cos(el_r)
+    # Screen right = forward x up
+    rx = fy * uz - fz * uy
+    ry = fz * ux - fx * uz
+    rz = fx * uy - fy * ux
+
+    if ov.get("azimuth") is not None or ov.get("elevation") is not None:
+        head = f"View (az {az:.0f}°, el {el:.0f}°)"
+    elif view == "current":
+        head = f"Current viewport (az {az:.0f}°, el {el:.0f}°)"
+    else:
+        head = f"{view.capitalize()} view (az {az:.0f}°, el {el:.0f}°)"
+
+    basis = (
+        f"camera on {_format_axis_dir(ex, ey, ez)} looking toward "
+        f"{_format_axis_dir(fx, fy, fz)}; "
+        f"screen right = {_format_axis_dir(rx, ry, rz)}, "
+        f"screen up = {_format_axis_dir(ux, uy, uz)}; "
+        f"axes: red=+X, green=+Y, blue=+Z"
+    )
+    extra = []
+    if ov.get("projection"):
+        extra.append(ov["projection"])
+    if ov.get("axes") is not None:
+        extra.append("axes on" if ov["axes"] else "axes off")
+    if ov.get("edges") is not None:
+        extra.append("edges on" if ov["edges"] else "edges off")
+    tail = f" [{', '.join(extra)}]" if extra else ""
+    return f"{head} — {basis}{tail}"
+
+
 def view_viewport(ctx: AIToolContext, view: str = "current",
                   azimuth: float | None = None, elevation: float | None = None,
                   projection: str | None = None, axes: bool | None = None,
@@ -861,6 +960,10 @@ def view_viewport(ctx: AIToolContext, view: str = "current",
         overrides["azimuth"] = None if azimuth is None else float(azimuth)
         overrides["elevation"] = None if elevation is None else float(elevation)
     plain = not custom_angle and all(v is None for v in overrides.values())
+
+    state = _live(ctx)
+    if state.get("render_error") and not state.get("rendering"):
+        return _render_failed(state["render_error"])
 
     if view == "current" and plain:
         if not ctx.viewport_png:
@@ -936,7 +1039,19 @@ def _live(ctx: AIToolContext) -> dict:
         if state:
             return state
     return {"geometry": ctx.geometry_summary, "console": ctx.console_text,
-            "rendering": False}
+            "rendering": False, "render_error": ctx.render_error}
+
+
+def _render_failed(err: str) -> str:
+    """Refuse to hand back stale geometry or a stale viewport image after a
+    failed render -- the GUI keeps the last valid mesh visible on screen, so
+    returning it would fool the model into thinking its broken edit worked."""
+    return (
+        "Error: the last render failed, so no current geometry or viewport "
+        "image is available (the viewport is still showing the previous "
+        "valid render). Fix the script error and re-render:\n"
+        + err
+    )
 
 
 def _wait_for_render(what: str) -> str:
@@ -966,9 +1081,11 @@ def describe_geometry(ctx: AIToolContext) -> str:
     """Measurements of the rendered solid -- the questions neither the
     source text nor a picture can answer."""
     state = _live(ctx)
+    if state.get("rendering"):
+        return _wait_for_render("measurements")
+    if state.get("render_error"):
+        return _render_failed(state["render_error"])
     if not state.get("geometry"):
-        if state.get("rendering"):
-            return _wait_for_render("measurements")
         return ("Error: nothing has been rendered yet. Call render() to "
                 "render the current script, then "
                 'schedule_followup(when="render") to be prompted with the '
@@ -982,9 +1099,11 @@ def check_geometry(ctx: AIToolContext) -> str:
     if ctx.check_geometry is None:
         return "Error: the geometry check isn't available in this session."
     state = _live(ctx)
+    if state.get("rendering"):
+        return _wait_for_render("the check")
+    if state.get("render_error"):
+        return _render_failed(state["render_error"])
     if not state.get("geometry"):
-        if state.get("rendering"):
-            return _wait_for_render("the check")
         return ("Error: nothing has been rendered yet. Call render() first, "
                 'then schedule_followup(when="render").')
     try:
@@ -1366,10 +1485,18 @@ TOOLS: list[dict] = [
     },
     {
         "name": "read_open_script",
-        "description": "Read the current contents of one open script, by id.",
+        "description": ("Read the current live contents of one open script, "
+                        "by id (including unsaved edits). Optionally pass "
+                        "start_line/end_line to read a specific line range."),
         "json_schema": {
             "type": "object",
-            "properties": {"id": {"type": "integer"}},
+            "properties": {
+                "id": {"type": "integer"},
+                "start_line": {"type": "integer",
+                               "description": "1-based first line to read. Optional."},
+                "end_line": {"type": "integer",
+                             "description": "1-based last line to read (inclusive). Optional."},
+            },
             "required": ["id"],
         },
         "handler": read_open_script,
@@ -1489,11 +1616,14 @@ TOOLS: list[dict] = [
                         "this to check shape, proportion or orientation -- "
                         "things the source alone doesn't show. Call it more "
                         "than once with different views to understand a "
-                        "shape properly. You can aim the camera anywhere "
-                        "with azimuth/elevation and override projection, "
-                        "axes and edges for the image without changing the "
-                        "user's own settings. Requires a vision-capable "
-                        "model."),
+                        "shape properly. Named views frame the whole model "
+                        "and use OpenSCAD axes (Z up): front is camera on -Y "
+                        "looking +Y, back=+Y, left=-X, right=+X, top=+Z, "
+                        "bottom=-Z. You can also aim anywhere with "
+                        "azimuth/elevation (azimuth 0°=+X right, 90°=+Y "
+                        "back, 180°=-X left, 270°=-Y front) and override "
+                        "projection, axes and edges without changing the "
+                        "user's settings. Requires a vision-capable model."),
         "json_schema": {
             "type": "object",
             "properties": {
@@ -1505,7 +1635,9 @@ TOOLS: list[dict] = [
                 },
                 "azimuth": {
                     "type": "number",
-                    "description": "Camera azimuth in degrees, any value.",
+                    "description": ("Camera azimuth in degrees "
+                                    "(0°=+X right, 90°=+Y back, 180°=-X left, "
+                                    "270°=-Y front)."),
                 },
                 "elevation": {
                     "type": "number",

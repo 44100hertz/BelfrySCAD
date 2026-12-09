@@ -7,10 +7,10 @@ import numpy as np
 from dataclasses import dataclass, field
 
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
-from PySide6.QtWidgets import QApplication, QLabel, QMenu, QPushButton
+from PySide6.QtWidgets import QApplication, QLabel, QMenu, QPushButton, QWidget
 from PySide6.QtCore import (Qt, QPoint, QSize, Signal, QTimer, QVariantAnimation,
                              QEasingCurve, QEvent)
-from PySide6.QtGui import (QMouseEvent, QWheelEvent, QNativeGestureEvent,
+from PySide6.QtGui import (QColor, QMouseEvent, QWheelEvent, QNativeGestureEvent,
                             QPainter, QPixmap, QIcon, QInputDevice, QTouchEvent,
                             QContextMenuEvent, QGuiApplication, QKeyEvent, QImage)
 
@@ -42,6 +42,71 @@ _TRACKPAD_PAN_SIGN = 1.0
 # recently: macOS sends them while fingers rest on the pad, ahead of and
 # alongside the scroll, and none at all for a Magic Mouse (probed).
 _TRACKPAD_TOUCH_WINDOW = 0.5
+
+
+class _AIBusyIndicator(QWidget):
+    """Pulsing circle in the viewport's lower-right corner while the AI
+    assistant is running a turn. A plain child widget so it never touches the
+    GL context and never appears in grabFramebuffer() screenshots."""
+
+    _SIZE = 28
+    _MARGIN = 12
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setFixedSize(self._SIZE, self._SIZE)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._phase = 0.0
+        self._timer = QTimer(self)
+        self._timer.setInterval(50)
+        self._timer.timeout.connect(self._tick)
+        self.hide()
+
+    def place_in(self, width: int, height: int):
+        self.move(max(0, width - self._SIZE - self._MARGIN),
+                  max(0, height - self._SIZE - self._MARGIN))
+
+    def set_active(self, active: bool):
+        if active:
+            self._phase = 0.0
+            self.show()
+            self.raise_()
+            self._timer.start()
+        else:
+            self._timer.stop()
+            self.hide()
+
+    def _tick(self):
+        self._phase = (self._phase + 0.14) % (2.0 * math.pi)
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        cx = self._SIZE / 2.0
+        cy = self._SIZE / 2.0
+        t = 0.5 + 0.5 * math.sin(self._phase)
+
+        # Outer pulsing halo
+        halo_r = 7.0 + 5.5 * t
+        halo_alpha = int(45 + 115 * (1.0 - t))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(56, 152, 255, halo_alpha))
+        p.drawEllipse(int(cx - halo_r), int(cy - halo_r),
+                      int(halo_r * 2), int(halo_r * 2))
+
+        # Subtle dark backing ring for contrast against both light and dark viewports
+        ring_r = 6.5
+        p.setBrush(QColor(0, 0, 0, 120))
+        p.drawEllipse(int(cx - ring_r), int(cy - ring_r),
+                      int(ring_r * 2), int(ring_r * 2))
+
+        # Solid inner dot
+        dot_r = 5.0
+        p.setBrush(QColor(56, 152, 255, 240))
+        p.drawEllipse(int(cx - dot_r), int(cy - dot_r),
+                      int(dot_r * 2), int(dot_r * 2))
+        p.end()
 
 
 def _swipe_zooms(is_mac: bool, trackpad_touched: bool) -> bool:
@@ -549,6 +614,9 @@ class Viewport(QOpenGLWidget):
         self._drag_gizmo_center: np.ndarray = np.zeros(3, dtype=np.float32)
         self._drag_start_1d: float = 0.0
 
+        # AI working indicator in the lower-right corner (never blocks mouse)
+        self._ai_busy_indicator = _AIBusyIndicator(self)
+
         # Busy overlay (render or debug)
         self._render_busy: bool = False
         self._debug_busy: bool = False
@@ -682,6 +750,7 @@ class Viewport(QOpenGLWidget):
         if self._orientation_cube is not None:
             self._orientation_cube.place_in(self.width())
             self._axis_indicator.place_in(self.height())
+        self._ai_busy_indicator.place_in(self.width(), self.height())
         if self._debug_paused or self._render_busy or self._debug_busy:
             self._position_busy_label()
         self.size_changed.emit(w, h)
@@ -1084,6 +1153,10 @@ class Viewport(QOpenGLWidget):
         """Opaque, as OpenSCAD's: frame dumps, Export as Image, Copy Image
         and the AI's view all come through here (`opaque_image`)."""
         return opaque_image(super().grabFramebuffer())
+
+    def set_ai_busy(self, busy: bool):
+        self._ai_busy_indicator.place_in(self.width(), self.height())
+        self._ai_busy_indicator.set_active(bool(busy))
 
     def set_render_busy(self, busy: bool):
         self._render_busy = busy

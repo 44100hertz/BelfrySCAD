@@ -684,11 +684,23 @@ class _RenderCallback(QObject):
         self._render_id = render_id
         self._repeat_blocks: dict[int, int] = {}   # repeat id -> console block
         self._landed = False                      # on_finished ran: no error
+        self._error_text = ""                     # parse/eval error if render failed
+
+    _ERROR_PREFIXES = (
+        "Parse error:",
+        "Eval error:",
+        "Runtime error:",
+        "Error:",
+        "Render stopped at",
+    )
 
     @Slot(str)
     def on_logged(self, msg: str):
         if self._render_id == self._mw._render_id:
-            self._mw._console.append_output(self._mw._relabel_paths(msg))
+            text = self._mw._relabel_paths(msg)
+            self._mw._console.append_output(text)
+            if text.startswith(self._ERROR_PREFIXES):
+                self._error_text = text.rstrip()
 
     @Slot(list)
     def on_logged_batch(self, msgs: list):
@@ -716,7 +728,9 @@ class _RenderCallback(QObject):
     @Slot(str)
     def on_parse_errored(self, captured: str):
         if self._render_id == self._mw._render_id:
-            self._mw._console.append_output(self._mw._relabel_paths(captured.rstrip()))
+            text = self._mw._relabel_paths(captured.rstrip())
+            self._error_text = text
+            self._mw._console.append_output(text)
             self._mw._parse_error_to_editor(self._file_tab, captured)
 
     @Slot(object, object, str)
@@ -733,6 +747,7 @@ class _RenderCallback(QObject):
     def on_finished(self, bodies, id_to_node, elapsed_ms: float, final_vp: dict, csg_tree: list, profile_result,
                     geometry=None, export_name=None):
         self._landed = True
+        self._mw._last_render_error = ""
         self._mw._on_render_done(self._file_tab, bodies, id_to_node, elapsed_ms, self._render_id, final_vp, csg_tree,
                                  profile_result=profile_result, geometry=geometry, export_name=export_name)
 
@@ -740,12 +755,15 @@ class _RenderCallback(QObject):
     def on_done(self):
         self._mw._set_render_busy(False)
         if self._render_id == self._mw._render_id:
-            if not self._landed and self._mw._animate_pane.is_playing():
-                # A frame that failed stops the animation, leaving its error
-                # on the console. Playing on cleared and reprinted it every
-                # frame, so it flashed too fast to read (#1116).
-                self._mw._animate_pane.pause()
-                self._mw.log("Animation paused: the frame did not render.")
+            if not self._landed:
+                if self._error_text:
+                    self._mw._last_render_error = self._error_text
+                if self._mw._animate_pane.is_playing():
+                    # A frame that failed stops the animation, leaving its error
+                    # on the console. Playing on cleared and reprinted it every
+                    # frame, so it flashed too fast to read (#1116).
+                    self._mw._animate_pane.pause()
+                    self._mw.log("Animation paused: the frame did not render.")
             self._mw._on_render_thread_done(self._file_tab)
 
 
@@ -1624,6 +1642,7 @@ class MainWindow(QMainWindow):
         self._ai_chat_pane = AIChatPane()
         self._ai_chat_pane.send_requested.connect(self._on_ai_send)
         self._ai_chat_pane.proposal_accepted.connect(self._on_ai_proposal_accepted)
+        self._ai_chat_pane.busy_changed.connect(self._viewport.set_ai_busy)
 
         self._ai_chat_dock = QDockWidget("AI Chat", self)
         self._ai_chat_dock.setObjectName("AIChatDock")
@@ -5018,6 +5037,7 @@ class MainWindow(QMainWindow):
                             viewport_png=png, viewport_note=note,
                             geometry_summary=self._geometry_summary(),
                             console_text=self._console_tail(),
+                            render_error=getattr(self, "_last_render_error", ""),
                             capture_view=self._capture_view_threadsafe,
                             ask_user=self._ask_user_threadsafe,
                             live_state=self._live_state_threadsafe,
@@ -5136,10 +5156,12 @@ class MainWindow(QMainWindow):
         ])
 
     # Named camera angles for the AI's view_viewport tool, as
-    # (azimuth, elevation). Matches the View menu's own presets.
+    # (azimuth, elevation). Matches Viewport.VIEW_PRESETS.
     _AI_VIEW_ANGLES = {
-        "front": (270, 0), "back": (90, 0), "left": (180, 0), "right": (0, 0),
-        "top": (270, 89), "bottom": (270, -89), "iso": (315, 35),
+        "front": (270.0, 0.0), "back": (90.0, 0.0),
+        "left": (180.0, 0.0), "right": (0.0, 0.0),
+        "top": (270.0, 89.9999), "bottom": (0.0, -89.9999),
+        "iso": (295.0, 35.0),
     }
 
     def _ask_user_threadsafe(self, questions: list) -> bool:
@@ -5286,7 +5308,8 @@ class MainWindow(QMainWindow):
         try:
             res = {"geometry": self._geometry_summary(),
                    "console": self._console_tail(),
-                   "rendering": self._render_busy()}
+                   "rendering": self._render_busy(),
+                   "render_error": getattr(self, "_last_render_error", "")}
             if req.get("check"):
                 res["check"] = self._geometry_check()
             if req.get("tabs"):
@@ -5810,12 +5833,15 @@ class MainWindow(QMainWindow):
         # overrides colour one AI-requested image only, never the user's
         # own display settings.
         saved = (cam.azimuth, cam.elevation, cam.roll, cam.orthographic,
-                 renderer.show_axes, renderer.show_edges)
+                 renderer.show_axes, renderer.show_edges,
+                 cam.target.copy(), cam.distance)
         ov = req.get("overrides") or {}
         try:
+            custom_angle = (ov.get("azimuth") is not None
+                            or ov.get("elevation") is not None)
             az, el = self._AI_VIEW_ANGLES.get(
                 req["view"], (cam.azimuth, cam.elevation))
-            if ov.get("azimuth") is not None or ov.get("elevation") is not None:
+            if custom_angle:
                 # An explicit angle wins over the named view.
                 az = ov.get("azimuth", cam.azimuth)
                 el = ov.get("elevation", cam.elevation)
@@ -5830,35 +5856,38 @@ class MainWindow(QMainWindow):
                 renderer.show_axes = bool(ov["axes"])
             if ov.get("edges") is not None:
                 renderer.show_edges = bool(ov["edges"])
+            if req["view"] != "current" or custom_angle:
+                # Frame the whole model so a zoomed-in or panned user camera
+                # doesn't clip or mis-center an AI-requested view.
+                self._viewport._frame_all(cam)
 
             png, _note = self._capture_viewport_png()
             if png:
                 import base64
+                effective_ov = {
+                    **ov,
+                    "projection": "orthographic" if cam.orthographic else "perspective",
+                    "axes": renderer.show_axes,
+                    "edges": renderer.show_edges,
+                }
                 req["result"] = (base64.b64encode(png).decode("ascii"),
-                                 self._describe_ai_view(req["view"], ov, az, el))
+                                 self._describe_ai_view(req["view"], effective_ov, az, el))
         except Exception as e:      # noqa: BLE001 -- the tool reports failure
             self.log(f"AI: could not render the {req['view']} view: {e}")
         finally:
             (cam.azimuth, cam.elevation, cam.roll, cam.orthographic,
-             renderer.show_axes, renderer.show_edges) = saved
+             renderer.show_axes, renderer.show_edges,
+             saved_target, saved_distance) = saved
+            cam.target = saved_target
+            cam.distance = saved_distance
             req["done"].set()
 
     @staticmethod
     def _describe_ai_view(view: str, ov: dict, az: float, el: float) -> str:
-        """Caption telling the model exactly what it's looking at -- it
-        can't tell an orthographic view from a perspective one by eye."""
-        if ov.get("azimuth") is not None or ov.get("elevation") is not None:
-            head = f"View at azimuth {az:.0f}°, elevation {el:.0f}°"
-        else:
-            head = f"{view.capitalize()} view"
-        extra = []
-        if ov.get("projection"):
-            extra.append(ov["projection"])
-        if ov.get("axes") is not None:
-            extra.append("axes on" if ov["axes"] else "axes off")
-        if ov.get("edges") is not None:
-            extra.append("edges on" if ov["edges"] else "edges off")
-        return f"{head} ({', '.join(extra)})" if extra else head
+        """Caption telling the model exactly what it's looking at -- view
+        angle, world-axis camera basis, projection, and overlays."""
+        from belfryscad.window.ai_tools import describe_view_orientation
+        return describe_view_orientation(view, az, el, ov)
 
     _AI_VIEWPORT_MAX_PX = 1024
 
@@ -5868,15 +5897,20 @@ class MainWindow(QMainWindow):
         once per turn alongside the text snapshot, and scaled down: a retina
         viewport is far larger than any model needs and costs prompt tokens
         for nothing."""
-        from belfryscad.window.ai_tools import image_to_png
+        from belfryscad.window.ai_tools import describe_view_orientation, image_to_png
         try:
             png = image_to_png(self._viewport.grabFramebuffer(),
                                self._AI_VIEWPORT_MAX_PX)
             if png is None:
                 return None, ""
-            cam = self._viewport._renderer.camera
-            note = (f"Rendered viewport, azimuth {cam.azimuth:.0f}°, "
-                    f"elevation {cam.elevation:.0f}°")
+            renderer = self._viewport._renderer
+            cam = renderer.camera
+            note = describe_view_orientation(
+                "current", cam.azimuth, cam.elevation,
+                {"projection": "orthographic" if cam.orthographic else "perspective",
+                 "axes": renderer.show_axes,
+                 "edges": renderer.show_edges},
+            )
             return png, note
         except Exception as e:      # noqa: BLE001 -- the turn proceeds without it
             self.log(f"AI: could not capture the viewport: {e}")

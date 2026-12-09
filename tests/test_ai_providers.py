@@ -563,3 +563,71 @@ class TestTrimMessagesForContext:
         trimmed = ai_providers.trim_messages_for_context(msgs, max_chars=500)
         assert [m.role for m in trimmed] == ["user", "assistant", "tool"]
         assert trimmed[0].text == "current question"
+
+    def test_synthetic_labeled_image_msg_stays_part_of_active_turn(self):
+        msgs = [
+            ChatMessage(role="user", text="old " * 200),
+            ChatMessage(role="assistant", text="reply " * 200),
+            ChatMessage(role="user", text="inspect the port"),
+            ChatMessage(role="assistant", tool_calls=[ToolCall("t1", "view_viewport", {})]),
+            ChatMessage(role="tool", text="Front view", tool_call_id="t1", tool_name="view_viewport"),
+            ChatMessage(role="user", text="Attached viewport image #1: Front view",
+                        images=[("abc", "image/png")], synthetic=True),
+        ]
+        trimmed = ai_providers.trim_messages_for_context(msgs, max_chars=400)
+        assert [m.role for m in trimmed] == ["user", "assistant", "tool", "user"]
+        assert trimmed[0].text == "inspect the port"
+        assert trimmed[-1].synthetic is True
+
+    def test_drops_earlier_reasoning_and_never_truncates_latest_tool_result(self):
+        latest_script = "module port() {\n" + ("  cube(1);\n" * 1000) + "}\n"
+        msgs = [
+            ChatMessage(role="user", text="check port"),
+            ChatMessage(role="assistant", reasoning="r" * 50_000,
+                        tool_calls=[ToolCall("t1", "read_console", {})]),
+            ChatMessage(role="tool", text="ok", tool_call_id="t1", tool_name="read_console"),
+            ChatMessage(role="assistant", reasoning="recent thought",
+                        tool_calls=[ToolCall("t2", "read_open_script", {"id": 2})]),
+            ChatMessage(role="tool", text=latest_script,
+                        tool_call_id="t2", tool_name="read_open_script"),
+        ]
+        trimmed = ai_providers.trim_messages_for_context(msgs, max_chars=20_000)
+        # Earlier reasoning dropped to make room, while latest reasoning & tool output stay intact
+        assert trimmed[1].reasoning == ""
+        assert trimmed[3].reasoning == "recent thought"
+        assert trimmed[4].text == latest_script
+
+
+class TestUsageAndTokenEstimates:
+    def test_openai_usage_chunk_parsed(self):
+        lines = [
+            'data: {"choices":[{"delta":{"content":"hi"}}]}',
+            'data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":300,"total_tokens":1500}}',
+            "data: [DONE]",
+        ]
+        evs = _events(_parse_openai_sse_lines, lines)
+        usage_evs = [e for e in evs if e.kind == "usage"]
+        assert len(usage_evs) == 1
+        assert usage_evs[0].usage["total_tokens"] == 1500
+
+    def test_anthropic_usage_events_parsed(self):
+        lines = [
+            'data: {"type":"message_start","message":{"usage":{"input_tokens":800}}}',
+            'data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}',
+            'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":120}}',
+        ]
+        evs = _events(_parse_anthropic_sse_lines, lines)
+        usage_evs = [e.usage for e in evs if e.kind == "usage"]
+        assert usage_evs == [{"input_tokens": 800}, {"output_tokens": 120}]
+
+    def test_estimate_and_format_tokens(self):
+        from belfryscad.window.ai_tools import TOOLS
+        msgs = [ChatMessage(role="user", text="a" * 4000, images=[("img", "image/png")])]
+        est = ai_providers.estimate_context_tokens(msgs, system="s" * 400)
+        assert est == 2100
+        # Real TOOLS entries include Python function `handler` values and must not crash.
+        est_with_tools = ai_providers.estimate_context_tokens(msgs, system="s" * 400, tools=TOOLS)
+        assert est_with_tools > est
+        assert ai_providers.format_token_count(850, exact=False) == "~850 tok"
+        assert ai_providers.format_token_count(2100, exact=False) == "~2.1k tok"
+        assert ai_providers.format_token_count(18400, exact=True) == "18.4k tok"
