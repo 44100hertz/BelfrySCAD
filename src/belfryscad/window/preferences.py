@@ -162,6 +162,10 @@ _DEFAULTS = {
     # Stop a render at this many warnings; 0 never. Design > Stop on First
     # Warning is the quick switch for 1 (#554).
     "render/stopAfterWarnings": 0,
+    # Resolve include/use against open unsaved editor buffers (and unsaved draft
+    # tabs) instead of only on-disk files. Off by default for legacy OpenSCAD
+    # parity; can also be toggled per session under Design.
+    "render/liveUnsavedDeps": False,
 }
 
 def parse_guide_columns(value) -> list[int]:
@@ -531,6 +535,17 @@ class PreferencesDialog(QDialog):
         self._stop_after.valueChanged.connect(
             lambda v: self._emit("render/stopAfterWarnings", int(v)))
         render_form.addRow("Stop rendering after:", self._stop_after)
+        self._live_unsaved_deps = QCheckBox(
+            "Use unsaved editor buffers for include/use by default")
+        self._live_unsaved_deps.setChecked(
+            s.value("render/liveUnsavedDeps", _DEFAULTS["render/liveUnsavedDeps"], type=bool))
+        self._live_unsaved_deps.setToolTip(
+            "Off (default) matches OpenSCAD: include/use always reads from disk.\n"
+            "On previews unsaved edits in sibling tabs (and AI draft tabs) without\n"
+            "saving them first. Can also be toggled anytime in the Design menu.")
+        self._live_unsaved_deps.toggled.connect(
+            lambda v: self._emit("render/liveUnsavedDeps", bool(v)))
+        render_form.addRow("Dependencies:", self._live_unsaved_deps)
         tabs.addTab(render_tab, "Render")
 
         # No Export tab: format options are asked by the export flow itself

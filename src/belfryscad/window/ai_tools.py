@@ -137,6 +137,233 @@ class Proposal:
     param_changes: dict | None = None
 
 
+@dataclass
+class TurnSnapshot:
+    """One point in the AI session's file/conversation history."""
+    index: int
+    label: str
+    kind: str = "ai"            # "baseline" | "ai" | "manual" | "reload"
+    # tab_id -> (filename, text_or_None_if_absent, opened_by_ai)
+    files: dict[int, tuple[str, str | None, bool]] = field(default_factory=dict)
+    message_count: int = 0
+    entry_count: int = 0
+    summaries: list[str] = field(default_factory=list)
+
+
+class HistoryTracker:
+    """Linear turn-by-turn history of AI edits, manual edits, and disk reloads.
+
+    Supports viewing turn-by-turn or cumulative diffs, reverting files to any
+    prior turn, and rewinding both files and AI conversation state to any turn.
+    No "Keep" state: saving a file is just normal File > Save / Save As.
+    """
+
+    def __init__(self):
+        self._turns: list[TurnSnapshot] = []
+        self._active_ai_turn: TurnSnapshot | None = None
+        self._pending_turn_label: str = ""
+        self._pending_msg_count: int = 0
+        self._pending_entry_count: int = 0
+
+    def reset(self) -> None:
+        self._turns.clear()
+        self._active_ai_turn = None
+        self._pending_turn_label = ""
+
+    def has_changes(self) -> bool:
+        return len(self._turns) > 1
+
+    def turns(self) -> list[TurnSnapshot]:
+        return list(self._turns)
+
+    def tracked_tab_ids(self) -> list[int]:
+        if not self._turns:
+            return []
+        return list(self._turns[-1].files.keys())
+
+    def latest_file_state(self, tab_id: int) -> tuple[str, str | None, bool] | None:
+        if not self._turns:
+            return None
+        return self._turns[-1].files.get(tab_id)
+
+    def begin_ai_turn(self, prompt_text: str, message_count: int, entry_count: int) -> None:
+        """Prepare metadata for an incoming AI turn. A TurnSnapshot is only
+        appended if the turn actually edits or creates at least one file."""
+        snippet = " ".join((prompt_text or "").split())
+        if len(snippet) > 48:
+            snippet = snippet[:45] + "…"
+        self._pending_turn_label = snippet or "AI edit"
+        self._pending_msg_count = message_count
+        self._pending_entry_count = entry_count
+        self._active_ai_turn = None
+
+    def finalize_ai_turn(self, message_count: int, entry_count: int) -> None:
+        """Record the post-turn conversation lengths on the active AI turn."""
+        if self._active_ai_turn is not None:
+            self._active_ai_turn.message_count = message_count
+            self._active_ai_turn.entry_count = entry_count
+            self._active_ai_turn = None
+
+    def _ensure_baseline(self, tab_id: int, filename: str,
+                         baseline_text: str | None, opened_by_ai: bool) -> None:
+        if not self._turns:
+            self._turns.append(TurnSnapshot(
+                index=0,
+                label="Initial (pre-AI)",
+                kind="baseline",
+                files={tab_id: (filename, baseline_text, opened_by_ai)},
+                message_count=self._pending_msg_count,
+                entry_count=self._pending_entry_count,
+            ))
+            return
+        # Backfill any earlier snapshots that didn't track this tab yet.
+        for t in self._turns:
+            if tab_id not in t.files:
+                t.files[tab_id] = (filename, baseline_text, opened_by_ai)
+
+    def record_ai_file_change(
+        self,
+        tab_id: int,
+        filename: str,
+        text_before: str | None,
+        text_after: str,
+        summary: str = "",
+        *,
+        opened_by_ai: bool = False,
+    ) -> TurnSnapshot:
+        """Record an AI edit (text_before is str) or new draft tab
+        (text_before is None) in the current AI turn."""
+        self._ensure_baseline(tab_id, filename, text_before, opened_by_ai)
+        if self._active_ai_turn is None:
+            prev_files = dict(self._turns[-1].files)
+            idx = len(self._turns)
+            label = f"Turn {idx}: {self._pending_turn_label or 'AI edit'}"
+            self._active_ai_turn = TurnSnapshot(
+                index=idx,
+                label=label,
+                kind="ai",
+                files=prev_files,
+                message_count=self._pending_msg_count,
+                entry_count=self._pending_entry_count,
+            )
+            self._turns.append(self._active_ai_turn)
+        # Preserve original opened_by_ai flag if tab was already tracked.
+        prev_opened = self._turns[0].files.get(tab_id, (filename, text_before, opened_by_ai))[2]
+        self._active_ai_turn.files[tab_id] = (filename, text_after, prev_opened or opened_by_ai)
+        if summary:
+            self._active_ai_turn.summaries.append(summary)
+        return self._active_ai_turn
+
+    def record_manual_change(
+        self,
+        changes: list[tuple[int, str, str | None, bool]],
+        *,
+        message_count: int = 0,
+        entry_count: int = 0,
+        custom_label: str | None = None,
+    ) -> TurnSnapshot | None:
+        """Record user hand-edits or disk reloads for tracked tabs.
+
+        `changes` is a list of `(tab_id, filename, live_text_or_None, reloaded)`.
+        Returns the new TurnSnapshot if any tracked tab differed from its last
+        recorded state, else None.
+        """
+        if not self._turns or not changes:
+            return None
+        prev = self._turns[-1].files
+        changed_names: list[str] = []
+        any_reloaded = False
+        new_files = dict(prev)
+        for tab_id, filename, live_text, reloaded in changes:
+            if tab_id not in prev:
+                continue
+            prev_name, prev_text, prev_opened = prev[tab_id]
+            if live_text == prev_text:
+                continue
+            name = filename or prev_name
+            new_files[tab_id] = (name, live_text, prev_opened)
+            changed_names.append(name)
+            if reloaded:
+                any_reloaded = True
+        if not changed_names:
+            return None
+        kind = "reload" if any_reloaded else "manual"
+        if custom_label:
+            label = custom_label
+        else:
+            verb = "Reloaded from disk" if any_reloaded else "Manual edit"
+            label = f"{verb}: {', '.join(changed_names)}"
+        snap = TurnSnapshot(
+            index=len(self._turns),
+            label=label,
+            kind=kind,
+            files=new_files,
+            message_count=message_count,
+            entry_count=entry_count,
+        )
+        self._turns.append(snap)
+        return snap
+
+    def files_changed_in_turn(self, turn_idx: int, *, cumulative: bool = False) -> list[int]:
+        if turn_idx < 0 or turn_idx >= len(self._turns):
+            return []
+        if turn_idx == 0:
+            return list(self._turns[0].files.keys())
+        base_idx = 0 if cumulative else turn_idx - 1
+        base = self._turns[base_idx].files
+        cur = self._turns[turn_idx].files
+        out: list[int] = []
+        for tab_id, (_name, text, _opened) in cur.items():
+            prev_text = base.get(tab_id, ("", None, False))[1]
+            if text != prev_text:
+                out.append(tab_id)
+        return out
+
+    def diff_for(self, turn_idx: int, tab_id: int, *, cumulative: bool = False) -> str:
+        if turn_idx <= 0 or turn_idx >= len(self._turns):
+            return ""
+        base_idx = 0 if cumulative else turn_idx - 1
+        base_entry = self._turns[base_idx].files.get(tab_id)
+        cur_entry = self._turns[turn_idx].files.get(tab_id)
+        if cur_entry is None:
+            return ""
+        old = (base_entry[1] if base_entry else None) or ""
+        new = cur_entry[1] or ""
+        if old == new:
+            return ""
+        name = cur_entry[0] or "script"
+        return "".join(difflib.unified_diff(
+            old.splitlines(keepends=True),
+            new.splitlines(keepends=True),
+            fromfile=f"a/{name}",
+            tofile=f"b/{name}",
+        ))
+
+    def snapshot_at(self, turn_idx: int) -> TurnSnapshot | None:
+        if 0 <= turn_idx < len(self._turns):
+            return self._turns[turn_idx]
+        return None
+
+    def rewind_to(self, turn_idx: int) -> TurnSnapshot | None:
+        if 0 <= turn_idx < len(self._turns):
+            self._turns = self._turns[:turn_idx + 1]
+            self._active_ai_turn = None
+            return self._turns[-1]
+        return None
+
+    def summary_label(self) -> str:
+        if not self.has_changes():
+            return ""
+        n_turns = len(self._turns) - 1
+        n_files = len(self._turns[-1].files)
+        f_word = "file" if n_files == 1 else "files"
+        t_word = "change" if n_turns == 1 else "changes"
+        return f"AI history: {n_files} {f_word}, {n_turns} {t_word}"
+
+    def __bool__(self) -> bool:
+        return self.has_changes()
+
+
 TRIGGER_DELAY = "delay"
 TRIGGER_RENDER = "render"
 TRIGGERS = (TRIGGER_DELAY, TRIGGER_RENDER)
@@ -283,12 +510,41 @@ class ScratchScadWorkspace:
         self._tmp_file: str | None = None
         self._tmp_dir = None
         self.entry_path: str = ""
+        self.overlay_paths: dict[str, str] = {}
+
+    @staticmethod
+    def _symlink_tree(src_dir: Path, dst_dir: Path,
+                      reserved_files: set[tuple[str, ...]],
+                      reserved_dirs: set[tuple[str, ...]],
+                      prefix: tuple[str, ...] = ()) -> None:
+        import os
+        try:
+            items = list(src_dir.iterdir())
+        except OSError:
+            return
+        for item in items:
+            if item.name.startswith("."):
+                continue
+            rel = prefix + (item.name,)
+            link = dst_dir / item.name
+            if rel in reserved_files:
+                continue
+            if rel in reserved_dirs and item.is_dir():
+                link.mkdir(parents=True, exist_ok=True)
+                ScratchScadWorkspace._symlink_tree(
+                    item, link, reserved_files, reserved_dirs, rel)
+                continue
+            if not link.exists():
+                try:
+                    os.symlink(item, link)
+                except OSError:
+                    pass
 
     def __enter__(self) -> "ScratchScadWorkspace":
-        import os
         import tempfile
         from belfryscad import scad_temp
 
+        self.overlay_paths = {}
         if not self._extra:
             self._tmp_file = scad_temp.write_temp_scad(self._source, near=self._near)
             self.entry_path = self._tmp_file
@@ -298,42 +554,39 @@ class ScratchScadWorkspace:
         root = Path(self._tmp_dir.name)
 
         # Validate all synthetic paths up front: relative .scad inside root only.
-        validated: list[tuple[Path, str]] = []
+        validated: list[tuple[str, Path, str]] = []
+        reserved_files: set[tuple[str, ...]] = {("_scratch_main.scad",)}
+        reserved_dirs: set[tuple[str, ...]] = set()
         for rel, content in self._extra.items():
             if not isinstance(rel, str) or not rel.strip():
                 raise ValueError("extra_files keys must be non-empty relative .scad paths.")
-            if Path(rel).is_absolute():
+            p_rel = Path(rel)
+            if p_rel.is_absolute():
                 raise ValueError(f"extra_files path must be relative: {rel!r}")
             if not _is_scad(rel):
                 raise ValueError(f"extra_files only allows .scad files: {rel!r}")
-            dest = root / rel
+            dest = root / p_rel
             if not is_path_within(root, dest):
                 raise ValueError(f"extra_files path escapes scratch dir: {rel!r}")
-            validated.append((dest, str(content)))
+            parts = dest.relative_to(root).parts
+            reserved_files.add(parts)
+            for i in range(1, len(parts)):
+                reserved_dirs.add(parts[:i])
+            validated.append((rel, dest, str(content)))
 
-        # Symlink non-colliding sibling entries from the project directory so
-        # existing `include <./util.scad>` / `use <./driver.scad>` keep working.
+        # Symlink non-colliding sibling entries from the project directory
+        # (recursing into directories that contain overlaid files) so existing
+        # `include <./util.scad>` / `use <./driver.scad>` keep working.
         if self._near:
-            proj = Path(self._near).resolve().parent
+            near_p = Path(self._near).resolve()
+            proj = near_p if near_p.is_dir() else near_p.parent
             if proj.is_dir():
-                top_reserved = {Path(rel).parts[0] for rel in self._extra}
-                top_reserved.add("_scratch_main.scad")
-                try:
-                    for item in proj.iterdir():
-                        if item.name in top_reserved or item.name.startswith("."):
-                            continue
-                        link = root / item.name
-                        if not link.exists():
-                            try:
-                                os.symlink(item, link)
-                            except OSError:
-                                pass
-                except OSError:
-                    pass
+                self._symlink_tree(proj, root, reserved_files, reserved_dirs)
 
-        for dest, content in validated:
+        for rel, dest, content in validated:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(content, encoding="utf-8")
+            self.overlay_paths[rel] = str(dest)
 
         entry = root / "_scratch_main.scad"
         entry.write_text(self._source, encoding="utf-8")
@@ -349,6 +602,68 @@ class ScratchScadWorkspace:
             self._tmp_dir.cleanup()
             self._tmp_dir = None
         return False
+
+
+def collect_unsaved_overlays(
+    tabs: list[tuple[int, str | None, str | None, str | None, bool, str]],
+    near_path: str | None,
+    exclude_tab_id: int | None = None,
+) -> dict[str, tuple[str, int]]:
+    """Collect relative `.scad` overlay entries from open unsaved/draft tabs.
+
+    Each item in `tabs` is `(tab_id, file_path, suggested_name, resolve_near,
+    is_modified, text)`. Returns `{rel_posix_path: (text, tab_id)}` for:
+    - Saved tabs in the same project directory (or subdirectory) that have
+      unsaved edits (`is_modified=True`), and
+    - Untitled draft tabs with a `.scad` `suggested_name` (matching the same
+      project directory when `resolve_near` is set).
+    """
+    proj_dir: Path | None = None
+    if near_path:
+        try:
+            np = Path(near_path).resolve()
+            proj_dir = np if np.is_dir() else np.parent
+            if not proj_dir.is_dir():
+                proj_dir = None
+        except OSError:
+            proj_dir = None
+
+    overlays: dict[str, tuple[str, int]] = {}
+    # Pass 1: real files with unsaved edits take precedence.
+    for tab_id, file_path, _suggested, _rnear, is_modified, text in tabs:
+        if exclude_tab_id is not None and tab_id == exclude_tab_id:
+            continue
+        if not file_path or not is_modified or proj_dir is None:
+            continue
+        try:
+            rel = Path(file_path).resolve().relative_to(proj_dir)
+        except (ValueError, OSError):
+            continue
+        rel_posix = rel.as_posix()
+        if _is_scad(rel_posix):
+            overlays[rel_posix] = (text, tab_id)
+
+    # Pass 2: untitled draft tabs with a suggested .scad filename.
+    for tab_id, file_path, suggested, rnear, _is_modified, text in tabs:
+        if exclude_tab_id is not None and tab_id == exclude_tab_id:
+            continue
+        if file_path or not suggested:
+            continue
+        name = Path(suggested).name
+        if not name or not _is_scad(name):
+            continue
+        if proj_dir is not None and rnear:
+            try:
+                rp = Path(rnear).resolve()
+                rdir = rp if rp.is_dir() else rp.parent
+                if rdir != proj_dir:
+                    continue
+            except OSError:
+                continue
+        if name not in overlays:
+            overlays[name] = (text, tab_id)
+
+    return overlays
 
 
 def list_library_files(ctx: AIToolContext) -> str:
