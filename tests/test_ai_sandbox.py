@@ -94,3 +94,83 @@ def test_minimal_tools_are_tiny_and_serializable():
         tools=MINIMAL_TOOLS,
     )
     assert toks < 2000
+
+
+def test_scratch_workspace_extra_files_and_symlinks(tmp_path):
+    from pathlib import Path
+    import pytest
+    from belfryscad.window.ai_tools import ScratchScadWorkspace
+
+    (tmp_path / "util.scad").write_text("module helper() { cube(1); }\n")
+    (tmp_path / "main.scad").write_text("include <./util.scad>\nhelper();\n")
+
+    with ScratchScadWorkspace(
+        "use <./parts/port.scad>\ninclude <./util.scad>\nport();\n",
+        near_path=str(tmp_path / "main.scad"),
+        extra_files={"parts/port.scad": "module port() { cylinder(h=5, r=2); }\n"},
+    ) as ws:
+        entry = Path(ws.entry_path)
+        assert entry.is_file()
+        scratch_root = entry.parent
+        assert (scratch_root / "parts" / "port.scad").is_file()
+        assert (scratch_root / "util.scad").is_file()
+        # Real project directory untouched
+        assert not (tmp_path / "parts").exists()
+    # Cleaned up on exit
+    assert not entry.exists()
+
+    # Security guards: reject non-.scad, absolute paths, and traversal
+    for bad in ("notes.txt", "/tmp/evil.scad", "../escape.scad"):
+        with pytest.raises(ValueError):
+            with ScratchScadWorkspace("cube(1);", extra_files={bad: "x"}):
+                pass
+
+
+def test_cad_preview_scad_attaches_views_and_passes_extra_files(tmp_path):
+    fake_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\n").decode("ascii")
+    seen = {}
+
+    def fake_preview(scad_source, views, ov, extra_files, near_path, cancel):
+        seen.update(scad_source=scad_source, views=views, ov=ov,
+                    extra_files=extra_files, near_path=near_path)
+        return {
+            "ok": True,
+            "error": "",
+            "console": "ECHO: 42",
+            "geometry": "1 solid",
+            "images": [(fake_b64, "Scratch preview — Front view"),
+                       (fake_b64, "Scratch preview — Top view")],
+        }
+
+    tabs = [TabSnapshot(2, "tub.scad", str(tmp_path / "tub.scad"), False, "cube(1);")]
+    ctx = _ctx(tmp_path, tabs=tabs, preview_scad=fake_preview)
+    sp = PythonScratchpad()
+    res = sp.run(
+        "r = cad.preview_scad('use <./p.scad>\\np();', views=['front', 'top'], "
+        "extra_files={'p.scad': 'module p(){cube(2);}'})\n"
+        "print(r['ok'], len(r['views']), r['console'])",
+        ctx,
+    )
+    assert "True 2 ECHO: 42" in res.text
+    assert len(res.images) == 2
+    assert seen["views"] == ["front", "top"]
+    assert seen["extra_files"] == {"p.scad": "module p(){cube(2);}"}
+    assert seen["near_path"] == str(tmp_path / "tub.scad")
+
+
+def test_extensions_doc_and_openscad_compat_prompt(tmp_path):
+    from belfryscad.window.ai_sandbox import build_minimal_system_prompt
+
+    default_prompt = build_minimal_system_prompt(openscad_compat=False)
+    assert "alpha_wrap" in default_prompt
+    assert "cad.extensions_doc()" in default_prompt
+    assert "`#`" in default_prompt and "`!`" in default_prompt
+
+    compat_prompt = build_minimal_system_prompt(openscad_compat=True)
+    assert "OpenSCAD compatibility mode is ON" in compat_prompt
+    assert "supported_feature" in compat_prompt
+    assert "`#`" in compat_prompt and "`!`" in compat_prompt
+
+    sp = PythonScratchpad()
+    res = sp.run("doc = cad.extensions_doc()\nprint('alpha_wrap' in doc, 'render_module' in doc, len(doc))", _ctx(tmp_path))
+    assert "True True" in res.text

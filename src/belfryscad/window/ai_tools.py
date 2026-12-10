@@ -212,6 +212,10 @@ class AIToolContext:
     # returning {ok, error, console, geometry} directly when it finishes in
     # time, or {ok: None, status: "still rendering", ...} on timeout.
     render_and_wait: Callable[[int | None, bool, float, object], dict] | None = None
+    # Evaluates scratch OpenSCAD source (plus optional synthetic extra_files
+    # dict) and captures one or more viewport views without touching any open
+    # editor tab or Undo history. Returns {ok, error, console, geometry, images}.
+    preview_scad: Callable[[str, list, dict, dict | None, str | None, object], dict] | None = None
     # Runs the mesh soundness check over the last render, on the GUI thread.
     # Slower than the other reads -- it is a full topology pass, and on the
     # merged mesh a union -- so it is its own call rather than part of the
@@ -257,6 +261,94 @@ def is_path_within(root: Path, path: Path) -> bool:
 
 def _is_scad(name: str) -> bool:
     return name.lower().endswith(".scad")
+
+
+class ScratchScadWorkspace:
+    """Context manager creating a temporary .scad entry file (and optional
+    synthetic multi-file `extra_files` hierarchy) for `cad.preview_scad`.
+
+    - Without `extra_files`: writes a single temp file beside `near_path` so
+      all relative include/use paths resolve identically to the open script.
+    - With `extra_files`: creates an isolated TemporaryDirectory, symlinks
+      non-colliding entries from `near_path`'s folder so existing project
+      includes still work, writes every synthetic `.scad` file in
+      `extra_files`, and cleans up the entire directory on exit.
+    """
+
+    def __init__(self, scad_source: str, near_path: str | None = None,
+                 extra_files: dict[str, str] | None = None):
+        self._source = scad_source
+        self._near = near_path
+        self._extra = dict(extra_files or {})
+        self._tmp_file: str | None = None
+        self._tmp_dir = None
+        self.entry_path: str = ""
+
+    def __enter__(self) -> "ScratchScadWorkspace":
+        import os
+        import tempfile
+        from belfryscad import scad_temp
+
+        if not self._extra:
+            self._tmp_file = scad_temp.write_temp_scad(self._source, near=self._near)
+            self.entry_path = self._tmp_file
+            return self
+
+        self._tmp_dir = tempfile.TemporaryDirectory(prefix="belfryscad_ai_scratch_")
+        root = Path(self._tmp_dir.name)
+
+        # Validate all synthetic paths up front: relative .scad inside root only.
+        validated: list[tuple[Path, str]] = []
+        for rel, content in self._extra.items():
+            if not isinstance(rel, str) or not rel.strip():
+                raise ValueError("extra_files keys must be non-empty relative .scad paths.")
+            if Path(rel).is_absolute():
+                raise ValueError(f"extra_files path must be relative: {rel!r}")
+            if not _is_scad(rel):
+                raise ValueError(f"extra_files only allows .scad files: {rel!r}")
+            dest = root / rel
+            if not is_path_within(root, dest):
+                raise ValueError(f"extra_files path escapes scratch dir: {rel!r}")
+            validated.append((dest, str(content)))
+
+        # Symlink non-colliding sibling entries from the project directory so
+        # existing `include <./util.scad>` / `use <./driver.scad>` keep working.
+        if self._near:
+            proj = Path(self._near).resolve().parent
+            if proj.is_dir():
+                top_reserved = {Path(rel).parts[0] for rel in self._extra}
+                top_reserved.add("_scratch_main.scad")
+                try:
+                    for item in proj.iterdir():
+                        if item.name in top_reserved or item.name.startswith("."):
+                            continue
+                        link = root / item.name
+                        if not link.exists():
+                            try:
+                                os.symlink(item, link)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+
+        for dest, content in validated:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+
+        entry = root / "_scratch_main.scad"
+        entry.write_text(self._source, encoding="utf-8")
+        self.entry_path = str(entry)
+        return self
+
+    def __exit__(self, *exc):
+        if self._tmp_file is not None:
+            from belfryscad import scad_temp
+            scad_temp.remove(self._tmp_file)
+            self._tmp_file = None
+        if self._tmp_dir is not None:
+            self._tmp_dir.cleanup()
+            self._tmp_dir = None
+        return False
 
 
 def list_library_files(ctx: AIToolContext) -> str:

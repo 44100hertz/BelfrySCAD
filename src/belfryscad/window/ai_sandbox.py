@@ -25,6 +25,7 @@ import statistics
 import threading
 import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from belfryscad.window.ai_tools import (
     TOOLS, AIToolContext, ToolImage,
@@ -141,6 +142,11 @@ class _CadHandle:
     def bosl2(self, name: str = "", topic: str = "", tutorial: str = "") -> str:
         return bosl2_docs(self._ctx, name=name, topic=topic, tutorial=tutorial)
 
+    def extensions_doc(self) -> str:
+        """Detailed Markdown reference for BelfrySCAD's OpenSCAD language
+        extensions (syntax, examples, and gotchas)."""
+        return load_extensions_doc()
+
     def params(self, id: int | None = None):
         """Customizer parameters as a Python list of dicts (or message if none)."""
         raw = list_parameters(self._ctx, self._tab_id(id))
@@ -209,6 +215,48 @@ class _CadHandle:
             self._images.append(res)
             return f"[image #{len(self._images)} attached] {res.caption}"
         return res
+
+    def preview_scad(
+        self,
+        scad_source: str,
+        views: list | None = None,
+        *,
+        projection: str = "orthographic",
+        axes: bool = True,
+        edges: bool = True,
+        extra_files: dict[str, str] | None = None,
+        id: int | None = None,
+    ) -> dict:
+        """Render scratch OpenSCAD code (optionally with synthetic
+        `extra_files={"mod.scad": "..."}` for unsaved multi-file hierarchies)
+        and capture viewport views WITHOUT modifying any open tab or Undo
+        history. `views` accepts named views ('front','back','left','right',
+        'top','bottom','iso') and/or (azimuth, elevation) pairs."""
+        fn = getattr(self._ctx, "preview_scad", None)
+        if fn is None:
+            return {"ok": False, "error": "preview_scad is not available in this session.",
+                    "console": "", "geometry": "", "views": []}
+        near_path = None
+        tabs = open_tabs(self._ctx)
+        if id is not None:
+            tab = next((t for t in tabs if t.id == int(id)), None)
+            near_path = tab.path if tab else None
+        elif tabs:
+            near_path = tabs[0].path
+        ov = {"projection": projection, "axes": axes, "edges": edges}
+        res = fn(scad_source, list(views or ["iso"]), ov, extra_files, near_path, self._cancel)
+        attached = []
+        for b64, cap in (res.get("images") or []):
+            img = ToolImage(data_b64=b64, mime="image/png", caption=cap)
+            self._images.append(img)
+            attached.append(f"[image #{len(self._images)} attached] {cap}")
+        return {
+            "ok": bool(res.get("ok")),
+            "error": res.get("error", ""),
+            "console": res.get("console", ""),
+            "geometry": res.get("geometry", ""),
+            "views": attached,
+        }
 
     # -- debugger, tests & follow-ups ---------------------------------------
 
@@ -321,23 +369,64 @@ def _clip_output(text: str) -> str:
             + f"\n... [output truncated at {_MAX_OUTPUT_CHARS:,} of {len(text):,} chars]")
 
 
-MINIMAL_SYSTEM_PROMPT = """\
+_EXTENSIONS_DOC_PATH = (
+    Path(__file__).resolve().parents[3] / "docs" / "language_extensions.md"
+)
+
+_EXTENSIONS_SUMMARY = """\
+BelfrySCAD language extensions (available unless OpenSCAD compatibility is requested):
+- `obj = render() { ... };` (braced form required; `render` is reserved) and `render_module("name", args...)`: evaluate geometry and return `{vertices, faces, volume, area, genus, boundingbox, dim}` without drawing.
+- `polyhedron(obj)` / `polygon(obj)` accept `render()` objects directly; `polyhedron()` also accepts BOSL2 `[vertices, faces]` 2-lists.
+- `children(separate=true)`: splice forwarded children as separate statements (so `difference() children(separate=true);` works).
+- `alpha_wrap(alpha, offset) { ... }` or `alpha_wrap(alpha, offset, points=[...])`: closed manifold shrink-wrap / mesh repair / point-cloud wrap.
+- 3D `offset(r= | delta=, chamfer=false)`: grows/shrinks 3D solids along face normals.
+- `export_as("name") { ... }` and `$export_name = "..."`: named parts in 3MF/OBJ/AMF and default export filename.
+- `profile_time("label") { ... }` / `x = profile_time("label") expr;`: inline timing via echo.
+- `object(k=v, ...)`, `roof()`, `sphere(style=...)`, and portable feature detection `!is_undef($_SUPPORTED_FEATURE) && supported_feature("name")`.
+Call `cad.extensions_doc()` for full syntax, examples, and gotchas."""
+
+_OPENSCAD_COMPAT_NOTE = """\
+OpenSCAD compatibility mode is ON:
+- Write standard upstream OpenSCAD-compatible code ONLY.
+- Do NOT use BelfrySCAD-only syntax (`obj = render() { ... };`, `profile_time`, 3D `offset()`, `alpha_wrap()`, `export_as()`, `children(separate=true)`) unless strictly necessary and guarded with `!is_undef($_SUPPORTED_FEATURE) && supported_feature("...")` (note: `render()` in expression position and `profile_time` are parser-level and cannot be guarded)."""
+
+
+def load_extensions_doc() -> str:
+    """Return the detailed Markdown reference for BelfrySCAD language extensions."""
+    try:
+        if _EXTENSIONS_DOC_PATH.is_file():
+            return _EXTENSIONS_DOC_PATH.read_text(encoding="utf-8")
+    except OSError:
+        pass
+    return _EXTENSIONS_SUMMARY
+
+
+def build_minimal_system_prompt(openscad_compat: bool = False) -> str:
+    ext_block = _OPENSCAD_COMPAT_NOTE if openscad_compat else _EXTENSIONS_SUMMARY
+    return f"""\
 You are an assistant embedded in BelfrySCAD, an OpenSCAD-style 3D CAD app.
 OpenSCAD uses right-handed Z-up axes: +X right, +Y back, +Z up.
 Named views: front=(-Y looking +Y), back=(+Y), left=(-X), right=(+X), top=(+Z), bottom=(-Z), iso.
 Azimuth convention: 0°=+X right, 90°=+Y back, 180°=-X left, 270°=-Y front.
 
 You have a persistent Python scratchpad (`run_python`) with `math`, `numpy` (`np`), `json`, `re`, and a `cad` API:
-- Read/search: `cad.tabs()`, `cad.read(id=None, start_line=None, end_line=None)`, `cad.project_files()`, `cad.read_project(path, ...)`, `cad.lib_files()`, `cad.search_lib(pattern, path="")`, `cad.read_lib(path, ...)`, `cad.bosl2(name="", topic="", tutorial="")`, `cad.params(id=None)`
+- Read/search: `cad.tabs()`, `cad.read(id=None, start_line=None, end_line=None)`, `cad.project_files()`, `cad.read_project(path, ...)`, `cad.lib_files()`, `cad.search_lib(pattern, path="")`, `cad.read_lib(path, ...)`, `cad.bosl2(name="", topic="", tutorial="")`, `cad.extensions_doc()`, `cad.params(id=None)`
 - Edit (all edits are proposals): `cad.replace(old_text, new_text, summary, id=None)`, `cad.edit(new_content, summary, id=None)`, `cad.set_params(changes, summary, id=None)`, `cad.new_script(filename, content, summary)`
-- Render & inspect: `cad.render(id=None, profile=False, wait=15.0)` (waits up to 15s and returns `{ok, error, console, geometry}`), `cad.console()`, `cad.geometry()`, `cad.check()`, `cad.eval(expr, id=None)`, `cad.profile()`, `cad.view(view="iso", azimuth=None, elevation=None, projection="orthographic", axes=True, edges=None)`
+- Render & inspect: `cad.render(id=None, profile=False, wait=15.0)` (waits up to 15s and returns `{{ok, error, console, geometry}}`), `cad.console()`, `cad.geometry()`, `cad.check()`, `cad.eval(expr, id=None)`, `cad.profile()`, `cad.view(view="iso", azimuth=None, elevation=None, projection="orthographic", axes=True, edges=None)`, `cad.preview_scad(scad_source, views=["iso"], projection="orthographic", axes=True, edges=True, extra_files=None, id=None)` (renders scratch `.scad` code — plus optional synthetic `extra_files={{"sub.scad": "..."}}` for unsaved `include`/`use` modules — and attaches views WITHOUT touching the user's open script)
 - Debug/tests/follow-up: `cad.debug(cmd, id=None, breakpoints=None)`, `cad.tests(action="list"|"read"|"run"|"gaps"|"add"|"edit"|"delete", ...)`, `cad.followup(prompt, when="render", delay_seconds=0)`
+
+{ext_block}
 
 Guidelines:
 - Batch related reads, math/clearance checks, and `cad.replace(...)` proposals inside a single `run_python` call whenever practical. Variables persist across calls.
+- Be bold with `cad.preview_scad(...)`: use it freely for cross-section cuts (`difference()` half-space slices), isolated modules, `%`-ghosted color clearance overlays, multi-file prototypes (`extra_files`), and pre-flighting candidate edits before proposing diffs. Prefer a 20ms visual section-cut check over burning thousands of tokens verifying 3D geometry purely analytically.
+- Once your changes are applied to the main model, feel free to highlight or isolate the modified part with `#` (transparent highlight) or `!` (show only) when it makes hand-inspection easier — and always remind the user which `#`/`!` modifier you left in and how to remove or move it to return to the prior view.
 - In Manual mode, the harness pauses after any round with proposals until the user accepts or rejects them, then tells you the result. In Plan mode, edit proposals are refused — describe changes in prose instead.
 - Only `.scad` files (and `.scadtest` suites via `cad.tests`) are accessible.
 - Use `ask_user` only when a genuine design choice cannot be settled from the script or geometry; after calling it, stop and wait for their reply."""
+
+
+MINIMAL_SYSTEM_PROMPT = build_minimal_system_prompt(openscad_compat=False)
 
 
 _ASK_USER_TOOL = next(t for t in TOOLS if t["name"] == "ask_user")

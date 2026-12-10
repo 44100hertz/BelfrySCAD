@@ -5046,6 +5046,7 @@ class MainWindow(QMainWindow):
                             live_state=self._live_state_threadsafe,
                             request_render=self._render_threadsafe,
                             render_and_wait=self._render_and_wait_threadsafe,
+                            preview_scad=self._preview_scad_threadsafe,
                             check_geometry=self._check_geometry_threadsafe,
                             live_tabs=self._live_tabs_threadsafe,
                             project_dirs=self._project_dirs_threadsafe,
@@ -5074,12 +5075,13 @@ class MainWindow(QMainWindow):
             clipped = True
         return ("(earlier output omitted)\n" + tail) if clipped else tail
 
-    def _geometry_summary(self) -> str:
-        """Measurements of the last render, as plain text for the
-        describe_geometry tool. Computed here on the GUI thread: Manifold
-        objects are never handed to the worker."""
+    def _geometry_summary(self, bodies=None) -> str:
+        """Measurements of the last render (or `bodies` when provided), as
+        plain text for describe_geometry / preview_scad. Computed here on the
+        GUI thread: Manifold objects are never handed to the worker."""
         import numpy as np
-        bodies = getattr(self, "_bodies", None)
+        if bodies is None:
+            bodies = getattr(self, "_bodies", None)
         if not bodies:
             return ""
         lines, total_v, total_a = [], 0.0, 0.0
@@ -5833,6 +5835,177 @@ class MainWindow(QMainWindow):
             "console": state.get("console") or "",
             "geometry": "" if err else (state.get("geometry") or ""),
         }
+
+    def _preview_scad_threadsafe(
+        self,
+        scad_source: str,
+        views: list,
+        overrides: dict | None = None,
+        extra_files: dict[str, str] | None = None,
+        near_path: str | None = None,
+        cancel=None,
+    ) -> dict:
+        """Evaluate scratch OpenSCAD source (plus optional synthetic
+        `extra_files`) on the worker thread and render requested views on the
+        GUI thread without modifying any open tab, Undo stack, or visible
+        viewport state."""
+        import threading
+        from PySide6.QtCore import QMetaObject
+        from belfryscad.window.ai_tools import ScratchScadWorkspace
+        try:
+            from openscad_cpp_evaluator import Evaluator
+        except ImportError:
+            return {"ok": False, "error": "Evaluator is not available in this session.",
+                    "console": "", "geometry": "", "images": []}
+
+        echo_lines: list[str] = []
+        try:
+            with ScratchScadWorkspace(scad_source, near_path=near_path,
+                                      extra_files=extra_files) as ws:
+                if cancel is not None and cancel.is_set():
+                    return {"ok": False, "error": "Canceled.",
+                            "console": "", "geometry": "", "images": []}
+                ev = Evaluator(echo_fn=echo_lines.append)
+                bodies, _id_map = ev.evaluate(ws.entry_path)
+        except Exception as e:      # noqa: BLE001 -- surfaced to the model
+            return {
+                "ok": False,
+                "error": str(e),
+                "console": "\n".join(echo_lines),
+                "geometry": "",
+                "images": [],
+            }
+
+        if not bodies:
+            return {
+                "ok": True,
+                "error": "",
+                "console": "\n".join(echo_lines),
+                "geometry": "No geometry produced (empty model).",
+                "images": [],
+            }
+
+        req = {
+            "bodies": bodies,
+            "views": list(views or ["iso"]),
+            "overrides": dict(overrides or {}),
+            "done": threading.Event(),
+            "result": None,
+        }
+        self._ai_preview_request = req
+        QMetaObject.invokeMethod(self, "_service_ai_preview_request",
+                                 Qt.ConnectionType.QueuedConnection)
+        if not req["done"].wait(30):
+            return {
+                "ok": False,
+                "error": "Timed out capturing scratch preview views.",
+                "console": "\n".join(echo_lines),
+                "geometry": "",
+                "images": [],
+            }
+        res = req["result"] or {}
+        return {
+            "ok": not bool(res.get("error")),
+            "error": res.get("error", ""),
+            "console": "\n".join(echo_lines),
+            "geometry": res.get("geometry", ""),
+            "images": res.get("images", []),
+        }
+
+    @Slot()
+    def _service_ai_preview_request(self):
+        """GUI thread: temporarily upload scratch `bodies`, grab all requested
+        views + geometry summary, and restore the user's real scene/camera
+        before returning to the event loop (zero visible flicker)."""
+        req = getattr(self, "_ai_preview_request", None)
+        if not req:
+            return
+        import base64
+        import numpy as np
+        from belfryscad.window.ai_tools import describe_view_orientation, image_to_png
+
+        renderer = self._viewport._renderer
+        cam = renderer.camera
+        saved_bodies = getattr(self, "_bodies", None)
+        saved_sel = getattr(renderer, "selected_id", None)
+        saved_bb_min = getattr(self._viewport, "_last_bb_min", None)
+        saved_bb_max = getattr(self._viewport, "_last_bb_max", None)
+        saved_cam = (
+            cam.azimuth, cam.elevation, cam.roll, cam.orthographic,
+            cam.target.copy(), cam.distance, cam.scene_bounds,
+            renderer.show_axes, renderer.show_edges,
+        )
+        bodies = req["bodies"]
+        ov = req.get("overrides") or {}
+        images: list[tuple[str, str]] = []
+        geom = ""
+        err = ""
+        try:
+            geom = self._geometry_summary(bodies)
+            self._viewport.load_geometry(bodies)
+            mins, maxs = [], []
+            for b in bodies:
+                if b.body.is_empty():
+                    continue
+                v = np.asarray(b.body.to_mesh().vert_properties[:, :3])
+                mins.append(v.min(axis=0))
+                maxs.append(v.max(axis=0))
+            if mins:
+                bb_min = np.min(mins, axis=0).astype(np.float32)
+                bb_max = np.max(maxs, axis=0).astype(np.float32)
+                self._viewport.frame_scene(bb_min, bb_max, reframe=True)
+
+            if ov.get("projection") is not None:
+                cam.orthographic = ov["projection"] == "orthographic"
+            if ov.get("axes") is not None:
+                renderer.show_axes = bool(ov["axes"])
+            if ov.get("edges") is not None:
+                renderer.show_edges = bool(ov["edges"])
+
+            for vspec in req.get("views") or ["iso"]:
+                if isinstance(vspec, (tuple, list)) and len(vspec) == 2:
+                    az, el = float(vspec[0]), float(vspec[1])
+                    vname = "custom"
+                    v_ov = {**ov, "azimuth": az, "elevation": el}
+                else:
+                    vname = str(vspec).lower()
+                    az, el = self._AI_VIEW_ANGLES.get(vname, self._AI_VIEW_ANGLES["iso"])
+                    v_ov = dict(ov)
+                cam.azimuth, cam.elevation, cam.roll = az, el, 0.0
+                self._viewport._frame_all(cam)
+                png = image_to_png(self._viewport.grabFramebuffer(),
+                                   self._AI_VIEWPORT_MAX_PX)
+                if png:
+                    eff_ov = {
+                        **v_ov,
+                        "projection": "orthographic" if cam.orthographic else "perspective",
+                        "axes": renderer.show_axes,
+                        "edges": renderer.show_edges,
+                    }
+                    cap = "Scratch preview — " + describe_view_orientation(
+                        vname, az, el, eff_ov)
+                    images.append((base64.b64encode(png).decode("ascii"), cap))
+        except Exception as e:      # noqa: BLE001
+            err = str(e)
+        finally:
+            try:
+                self._viewport.load_geometry(saved_bodies or [])
+                renderer.selected_id = saved_sel
+                (cam.azimuth, cam.elevation, cam.roll, cam.orthographic,
+                 saved_target, saved_distance, saved_bounds,
+                 renderer.show_axes, renderer.show_edges) = saved_cam
+                cam.target = saved_target
+                cam.distance = saved_distance
+                cam.scene_bounds = saved_bounds
+                if saved_bb_min is not None:
+                    self._viewport._last_bb_min = saved_bb_min
+                if saved_bb_max is not None:
+                    self._viewport._last_bb_max = saved_bb_max
+                self._viewport.update()
+            except Exception:      # noqa: BLE001
+                pass
+            req["result"] = {"error": err, "geometry": geom, "images": images}
+            req["done"].set()
 
     @Slot()
     def _render_for_ai(self):
