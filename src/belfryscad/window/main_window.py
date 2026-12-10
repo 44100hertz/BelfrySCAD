@@ -5887,7 +5887,7 @@ class MainWindow(QMainWindow):
 
         req = {
             "bodies": bodies,
-            "views": list(views or ["iso"]),
+            "views": ["iso"] if views is None else list(views),
             "overrides": dict(overrides or {}),
             "done": threading.Event(),
             "result": None,
@@ -5937,6 +5937,19 @@ class MainWindow(QMainWindow):
         )
         bodies = req["bodies"]
         ov = req.get("overrides") or {}
+        want_views = req.get("views")
+        if want_views is None:
+            want_views = ["iso"]
+        if not want_views:
+            # Geometry-only CSG probe: skip GPU upload, framebuffer grabs, and restore.
+            try:
+                geom = self._geometry_summary(bodies)
+                req["result"] = {"error": "", "geometry": geom, "images": []}
+            except Exception as e:      # noqa: BLE001
+                req["result"] = {"error": str(e), "geometry": "", "images": []}
+            finally:
+                req["done"].set()
+            return
         images: list[tuple[str, str]] = []
         geom = ""
         err = ""
@@ -5962,7 +5975,7 @@ class MainWindow(QMainWindow):
             if ov.get("edges") is not None:
                 renderer.show_edges = bool(ov["edges"])
 
-            for vspec in req.get("views") or ["iso"]:
+            for vspec in want_views:
                 if isinstance(vspec, (tuple, list)) and len(vspec) == 2:
                     az, el = float(vspec[0]), float(vspec[1])
                     vname = "custom"

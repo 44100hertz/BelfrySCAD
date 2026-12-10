@@ -86,11 +86,16 @@ def test_cad_render_uses_sync_render_and_wait(tmp_path):
     assert called == [(None, False, 5.0)]
 
 
-def test_minimal_tools_are_tiny_and_serializable():
+def test_minimal_tools_are_tiny_and_serializable(tmp_path, monkeypatch):
+    from belfryscad.window import belfryscad_wiki as bwiki
+    from belfryscad.window.ai_sandbox import build_minimal_system_prompt
+    monkeypatch.setattr(bwiki, "_CACHE_DIR", tmp_path / "no_cache")
+    monkeypatch.setattr(bwiki, "_BUNDLE_DIR", tmp_path / "no_bundle")
     assert [t["name"] for t in MINIMAL_TOOLS] == ["run_python", "ask_user"]
+    prompt = build_minimal_system_prompt(openscad_compat=False, allow_network=False)
     toks = estimate_context_tokens(
         [ChatMessage(role="user", text="hi")],
-        system=MINIMAL_SYSTEM_PROMPT,
+        system=prompt,
         tools=MINIMAL_TOOLS,
     )
     assert toks < 2000
@@ -157,20 +162,57 @@ def test_cad_preview_scad_attaches_views_and_passes_extra_files(tmp_path):
     assert seen["extra_files"] == {"p.scad": "module p(){cube(2);}"}
     assert seen["near_path"] == str(tmp_path / "tub.scad")
 
+    # Explicit views=[] must stay empty (geometry-only probe), not default to ["iso"].
+    sp.run("cad.preview_scad('cube(1);', views=[])", ctx)
+    assert seen["views"] == []
 
-def test_extensions_doc_and_openscad_compat_prompt(tmp_path):
+
+def test_extensions_doc_and_openscad_compat_prompt(tmp_path, monkeypatch):
+    from belfryscad.window import belfryscad_wiki as bwiki
     from belfryscad.window.ai_sandbox import build_minimal_system_prompt
 
-    default_prompt = build_minimal_system_prompt(openscad_compat=False)
-    assert "alpha_wrap" in default_prompt
-    assert "cad.extensions_doc()" in default_prompt
-    assert "`#`" in default_prompt and "`!`" in default_prompt
+    # Populate a fake cached/bundled wiki directory so tests never hit network.
+    bundle = tmp_path / "wiki"
+    bundle.mkdir()
+    (bundle / "_Sidebar.md").write_text(
+        "- [[Home]]\n- [Language Extensions](Language-Extensions)\n- [[AI-Chat]]\n",
+        encoding="utf-8",
+    )
+    (bundle / "Language-Extensions.md").write_text(
+        "# Language Extensions\n\nIntro line one.\nIntro line two.\n\n## alpha_wrap\n\nDetails...\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(bwiki, "_BUNDLE_DIR", bundle)
+    monkeypatch.setattr(bwiki, "_CACHE_DIR", tmp_path / "empty_cache")
 
-    compat_prompt = build_minimal_system_prompt(openscad_compat=True)
+    assert bwiki.extract_intro((bundle / "Language-Extensions.md").read_text()) == (
+        "Intro line one.\nIntro line two."
+    )
+    assert set(bwiki.list_pages(allow_network=False)) == {
+        "Home", "Language-Extensions", "AI-Chat"
+    }
+
+    default_prompt = build_minimal_system_prompt(openscad_compat=False, allow_network=False)
+    assert "Intro line one." in default_prompt
+    assert "Details..." not in default_prompt
+    assert "cad.wiki('Language-Extensions')" in default_prompt
+    assert "ask the user first via `ask_user`" in default_prompt
+    assert "`#`" in default_prompt and "`!`" in default_prompt
+    assert "/* [TabName] */" in default_prompt and "[min:step:max]" in default_prompt
+
+    compat_prompt = build_minimal_system_prompt(openscad_compat=True, allow_network=False)
     assert "OpenSCAD compatibility mode is ON" in compat_prompt
-    assert "supported_feature" in compat_prompt
+    assert "Intro line one." not in compat_prompt
     assert "`#`" in compat_prompt and "`!`" in compat_prompt
 
+    # Patch fetch_page/list_pages to offline mode for scratchpad call
+    orig_fetch = bwiki.fetch_page
+    orig_list = bwiki.list_pages
+    monkeypatch.setattr(bwiki, "fetch_page", lambda page, **kw: orig_fetch(page, allow_network=False))
+    monkeypatch.setattr(bwiki, "list_pages", lambda **kw: orig_list(allow_network=False))
+
     sp = PythonScratchpad()
-    res = sp.run("doc = cad.extensions_doc()\nprint('alpha_wrap' in doc, 'render_module' in doc, len(doc))", _ctx(tmp_path))
-    assert "True True" in res.text
+    r_list = sp.run("cad.wiki()", _ctx(tmp_path))
+    assert "Language-Extensions" in r_list.text
+    r_page = sp.run("cad.wiki('Language-Extensions')", _ctx(tmp_path))
+    assert "## alpha_wrap" in r_page.text
