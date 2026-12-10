@@ -990,18 +990,21 @@ class AIChatPane(QWidget):
         """
         parts = []
         for kind, text in self._entries:
-            if kind in ("user", "followup"):
+            if kind in ("user", "followup", "decision"):
                 if parts:
                     # A paragraph holding only a non-breaking space: extra
                     # blank lines collapse in Markdown, so this is what
                     # actually opens up space before each new request.
                     parts.append(" ")
-                # A follow-up is the model prompting itself through
-                # schedule_followup. It reads as a new request, and gets a
-                # request's spacing, but the user never wrote it and it
-                # must not be attributed to them.
-                who = "You" if kind == "user" else "Follow-up"
-                parts.append(f"**{who}:** {text}")
+                if kind == "decision":
+                    parts.append(f"**Decisions:**\n\n{text}")
+                else:
+                    # A follow-up is the model prompting itself through
+                    # schedule_followup. It reads as a new request, and gets a
+                    # request's spacing, but the user never wrote it and it
+                    # must not be attributed to them.
+                    who = "You" if kind == "user" else "Follow-up"
+                    parts.append(f"**{who}:** {text}")
             elif kind == "assistant":
                 parts.append(text)
             else:
@@ -1303,8 +1306,9 @@ class AIChatPane(QWidget):
         if self._streaming:
             self._cancel_turn()
 
-    def submit_user_text(self, text: str):
-        """Send `text` as though the user had typed it and pressed Send.
+    def submit_user_text(self, text: str, kind: str = "user"):
+        """Send `text` into the conversation (either as a normal user turn or
+        as structured `kind="decision"` answers from `ask_user`).
 
         Deferred while a turn is running -- the ask_user answer usually
         arrives after the model has stopped, but nothing guarantees it, and
@@ -1315,12 +1319,14 @@ class AIChatPane(QWidget):
         if not text:
             return
         if self._streaming:
-            self._pending_user_text = text
+            self._pending_user_text = (text, kind)
             return
         self._followup_chain = 0     # a real answer means the user is engaged
-        self._say(text, kind="user")
+        self._say(text, kind=kind)
         self._scroll_to_end()
-        self.send_requested.emit(text)
+        sent = (f"[User decisions for ask_user]\n{text}"
+                if kind == "decision" else text)
+        self.send_requested.emit(sent)
 
     def _set_streaming(self, on: bool):
         self._streaming = on
@@ -1332,7 +1338,11 @@ class AIChatPane(QWidget):
             # inline: this runs while the finishing turn is still unwinding.
             pending, self._pending_user_text = self._pending_user_text, ""
             if pending:
-                QTimer.singleShot(0, lambda t=pending: self.submit_user_text(t))
+                if isinstance(pending, tuple):
+                    t, k = pending
+                else:
+                    t, k = pending, "user"
+                QTimer.singleShot(0, lambda t=t, k=k: self.submit_user_text(t, kind=k))
 
     def _set_status(self, text: str | None):
         """Show `text` (plus total turn elapsed time and context usage) in the
