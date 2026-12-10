@@ -641,10 +641,9 @@ class PreferencesDialog(QDialog):
             "Keep AI-generated code compatible with upstream OpenSCAD")
         self._ai_openscad_compat.setToolTip(
             "When checked, instructs the AI to stick to standard upstream "
-            "OpenSCAD syntax and avoid BelfrySCAD-only extensions (or guard "
-            "them with supported_feature()). When unchecked, the AI may use "
-            "BelfrySCAD extensions such as 3D offset(), alpha_wrap(), "
-            "render() expressions, children(separate=true), and export_as().")
+            "OpenSCAD syntax and not use BelfrySCAD-only extensions. When "
+            "unchecked (default), the AI will reuse extensions if the script "
+            "already uses them, or ask you first before introducing one.")
         self._ai_openscad_compat.setChecked(
             bool(load_preference("ai/openscadCompat", type_=bool)))
         self._ai_openscad_compat.toggled.connect(
