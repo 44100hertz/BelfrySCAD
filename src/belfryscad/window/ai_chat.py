@@ -35,6 +35,7 @@ from belfryscad.window.ai_log import AISessionLogger
 from belfryscad.window.ai_mcp import McpToolServer
 from belfryscad.window.ai_sandbox import (
     MINIMAL_SYSTEM_PROMPT, MINIMAL_TOOLS, PythonScratchpad,
+    build_minimal_system_prompt,
 )
 from belfryscad.window.ai_secrets import get_api_key
 from belfryscad.window.ai_tools import (
@@ -216,7 +217,8 @@ class _AIWorker(QObject):
                  images: "list[tuple[str, str]] | None" = None,
                  logger: AISessionLogger | None = None,
                  proposal_gate: _ProposalGate | None = None,
-                 scratchpad: PythonScratchpad | None = None):
+                 scratchpad: PythonScratchpad | None = None,
+                 system_prompt: str = MINIMAL_SYSTEM_PROMPT):
         super().__init__()
         self._provider = provider
         self._base_url = base_url
@@ -236,6 +238,7 @@ class _AIWorker(QObject):
         self._logger = logger
         self._proposal_gate = proposal_gate
         self._scratchpad = scratchpad or PythonScratchpad()
+        self._system_prompt = system_prompt
         self._final_assistant_text = ""
         self._final_assistant_reasoning = ""
         self._final_assistant_reasoning_details: list[dict] = []
@@ -292,14 +295,14 @@ class _AIWorker(QObject):
             self.thinking.emit()
             wire_messages = trim_messages_for_context(self._messages)
             base_tokens = estimate_context_tokens(
-                wire_messages, MINIMAL_SYSTEM_PROMPT, MINIMAL_TOOLS)
+                wire_messages, self._system_prompt, MINIMAL_TOOLS)
             self.context_updated.emit(base_tokens, False)
             streamed_chars = 0
             last_reported_chars = 0
             anth_input_tokens = 0
             round_usage: dict | None = None
             for ev in stream(self._base_url, self._api_key, self._model,
-                             wire_messages, MINIMAL_TOOLS, MINIMAL_SYSTEM_PROMPT,
+                             wire_messages, MINIMAL_TOOLS, self._system_prompt,
                              self._cancel):
                 if self._cancel.is_set():
                     return
@@ -1214,12 +1217,15 @@ class AIChatPane(QWidget):
         self._set_streaming(True)
         self._inline_open = False  # first delta opens its own line
 
+        openscad_compat = bool(s.value("ai/openscadCompat", False, type=bool))
+        sys_prompt = build_minimal_system_prompt(openscad_compat=openscad_compat)
         worker = _AIWorker(provider, base_url, api_key, model,
                            self._messages, ctx, self._cancel,
                            cli_session=cli_session, user_text=user_text,
                            images=images, logger=self._logger,
                            proposal_gate=self._proposal_gate,
-                           scratchpad=self._scratchpad)
+                           scratchpad=self._scratchpad,
+                           system_prompt=sys_prompt)
         thread = QThread()
         worker.moveToThread(thread)
         worker.text_delta.connect(self._on_text_delta, Qt.ConnectionType.QueuedConnection)

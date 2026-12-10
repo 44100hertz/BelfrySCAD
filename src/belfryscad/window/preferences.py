@@ -88,6 +88,7 @@ _DEFAULTS = {
     "colorThemes/custom": "{}",  # JSON-encoded {name: {background, object, axes, unselected_vertex}}
     "ai/activeProvider": "openai",
     "ai/claudeCliPath": "",   # empty -> look on PATH
+    "ai/openscadCompat": False,  # False -> AI may use BelfrySCAD language extensions
     # One object per disconnected piece in 3MF/AMF/OBJ/PLY/VRML/X3D. Off
     # matches OpenSCAD, which writes one object however many pieces a model
     # is in; on was the only behaviour until issue #319, where a slicer
@@ -635,6 +636,20 @@ class PreferencesDialog(QDialog):
         self._ai_note.setWordWrap(True)
         self._ai_note.setEnabled(False)
         ai_form.addRow("", self._ai_note)
+
+        self._ai_openscad_compat = QCheckBox(
+            "Keep AI-generated code compatible with upstream OpenSCAD")
+        self._ai_openscad_compat.setToolTip(
+            "When checked, instructs the AI to stick to standard upstream "
+            "OpenSCAD syntax and avoid BelfrySCAD-only extensions (or guard "
+            "them with supported_feature()). When unchecked, the AI may use "
+            "BelfrySCAD extensions such as 3D offset(), alpha_wrap(), "
+            "render() expressions, children(separate=true), and export_as().")
+        self._ai_openscad_compat.setChecked(
+            bool(load_preference("ai/openscadCompat", type_=bool)))
+        self._ai_openscad_compat.toggled.connect(
+            lambda checked: self._emit("ai/openscadCompat", bool(checked)))
+        ai_form.addRow("Compatibility:", self._ai_openscad_compat)
 
         self._ai_preset.currentIndexChanged.connect(self._on_ai_preset_changed)
         self._load_ai_preset_fields()
