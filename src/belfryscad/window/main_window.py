@@ -5994,14 +5994,10 @@ class MainWindow(QMainWindow):
         viewport state."""
         import threading
         from PySide6.QtCore import QMetaObject
+        from belfryscad.window.ai_eval_worker import run_isolated_eval
         from belfryscad.window.ai_tools import ScratchScadWorkspace
-        try:
-            from openscad_cpp_evaluator import Evaluator
-        except ImportError:
-            return {"ok": False, "error": "Evaluator is not available in this session.",
-                    "console": "", "geometry": "", "images": []}
 
-        echo_lines: list[str] = []
+        console_text = ""
         merged_extra: dict[str, str] = {}
         try:
             # Inherit unsaved open-tab buffers beneath explicit extra_files so
@@ -6016,22 +6012,34 @@ class MainWindow(QMainWindow):
                 if cancel is not None and cancel.is_set():
                     return {"ok": False, "error": "Canceled.",
                             "console": "", "geometry": "", "images": []}
-                ev = Evaluator(echo_fn=echo_lines.append)
-                bodies, _id_map = ev.evaluate(ws.entry_path)
+                # Run C++ evaluation in an isolated subprocess so any native
+                # SIGSEGV/SIGABRT on degenerate scratch geometry returns a clean
+                # error to the model instead of crashing BelfrySCAD.
+                ev_res = run_isolated_eval(ws.entry_path, cancel=cancel)
         except Exception as e:      # noqa: BLE001 -- surfaced to the model
             return {
                 "ok": False,
                 "error": str(e),
-                "console": "\n".join(echo_lines),
+                "console": console_text,
                 "geometry": "",
                 "images": [],
             }
 
+        console_text = ev_res.get("console") or ""
+        if not ev_res.get("ok"):
+            return {
+                "ok": False,
+                "error": ev_res.get("error") or "Scratch evaluation failed.",
+                "console": console_text,
+                "geometry": "",
+                "images": [],
+            }
+        bodies = ev_res.get("bodies") or []
         if not bodies:
             return {
                 "ok": True,
                 "error": "",
-                "console": "\n".join(echo_lines),
+                "console": console_text,
                 "geometry": "No geometry produced (empty model).",
                 "images": [],
             }
@@ -6050,7 +6058,7 @@ class MainWindow(QMainWindow):
             return {
                 "ok": False,
                 "error": "Timed out capturing scratch preview views.",
-                "console": "\n".join(echo_lines),
+                "console": console_text,
                 "geometry": "",
                 "images": [],
             }
@@ -6058,7 +6066,7 @@ class MainWindow(QMainWindow):
         return {
             "ok": not bool(res.get("error")),
             "error": res.get("error", ""),
-            "console": "\n".join(echo_lines),
+            "console": console_text,
             "geometry": res.get("geometry", ""),
             "images": res.get("images", []),
         }
