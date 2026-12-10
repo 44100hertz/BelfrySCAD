@@ -5220,7 +5220,7 @@ class MainWindow(QMainWindow):
             return
         text = self._format_ai_answers(dlg.questions, dlg.answers)
         if text:
-            pane.submit_user_text(text)
+            pane.submit_user_text(text, kind="decision")
         else:
             # Accepted with nothing chosen and nothing typed. Treated as a
             # dismissal rather than sent as an empty answer, which would read
@@ -5229,17 +5229,18 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _format_ai_answers(questions: list, answers: list) -> str:
-        """The answers as the user would have typed them."""
+        """Structured Markdown bullet list of the user's decisions."""
         lines = []
         for spec, ans in zip(questions, answers):
             picked = ans.get("selected") or []
             note = (ans.get("note") or "").strip()
             if not picked and not note:
                 continue
+            label = (spec.get("header") or spec.get("question") or "").strip()
             body = ", ".join(picked) if picked else ""
             if note:
                 body = f"{body} ({note})" if body else note
-            lines.append(f"{spec.get('question', '').strip()} {body}".strip())
+            lines.append(f"- **{label}:** {body}" if label else f"- {body}")
         return "\n".join(lines)
 
     def _render_busy(self) -> bool:

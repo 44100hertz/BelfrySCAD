@@ -104,7 +104,8 @@ class _QuestionBlock(QWidget):
                     lambda on, md=detail: self._show_detail(md) if on else None)
 
         # Always offer an "Other…" escape hatch so the user is never boxed
-        # into bad options the model invented.
+        # into bad options the model invented. Uses the commentary box below
+        # rather than adding a second text field.
         other_btn = QCheckBox("Other…") if self.multi else QRadioButton("Other…")
         self._group.addButton(other_btn, len(self._options))
         self._other_btn = other_btn
@@ -112,16 +113,6 @@ class _QuestionBlock(QWidget):
         opts.addWidget(other_btn)
         other_btn.installEventFilter(self)
         other_btn.toggled.connect(self._on_other_toggled)
-
-        other_row = QHBoxLayout()
-        other_row.setContentsMargins(_DESC_INDENT, 0, 0, 4)
-        other_input = QLineEdit()
-        other_input.setPlaceholderText("Specify your own answer…")
-        other_input.installEventFilter(self)
-        other_input.textChanged.connect(self._on_other_text_changed)
-        other_row.addWidget(other_input)
-        opts.addLayout(other_row)
-        self._other_input = other_input
 
         opts.addStretch()
         if self.detailed:
@@ -142,22 +133,21 @@ class _QuestionBlock(QWidget):
         note = QLineEdit()
         note.setPlaceholderText("Anything to add? (optional)")
         note.installEventFilter(self)
+        note.textChanged.connect(self._on_changed)
         outer.addWidget(note)
         self._note = note
 
-    def _on_changed(self, _checked: bool = False):
+    def _on_changed(self, *_args):
         self.changed.emit()
 
     def _on_other_toggled(self, checked: bool):
         if checked:
+            self._note.setPlaceholderText("Describe your choice… (required for Other)")
             if self.detail_pane is not None:
-                self.detail_pane.setMarkdown("*Type your own answer in the field under **Other…**.*")
-            self._other_input.setFocus()
-        self.changed.emit()
-
-    def _on_other_text_changed(self, text: str):
-        if text.strip() and not self._other_btn.isChecked():
-            self._other_btn.setChecked(True)
+                self.detail_pane.setMarkdown("*Describe your choice in the box below.*")
+            self._note.setFocus()
+        else:
+            self._note.setPlaceholderText("Anything to add? (optional)")
         self.changed.emit()
 
     def _detail_for(self, i: int) -> str:
@@ -178,7 +168,7 @@ class _QuestionBlock(QWidget):
             # already does -- leaving the question navigable two ways and the
             # tabs by none. Text inputs are exempt: Left/Right there is
             # ordinary text editing.
-            if obj in (self._note, self._other_input):
+            if obj is self._note:
                 return super().eventFilter(obj, event)
             self.tab_step.emit(-1 if key == Qt.Key.Key_Left else 1)
             return True
@@ -193,21 +183,23 @@ class _QuestionBlock(QWidget):
     def is_answered(self) -> bool:
         """True once the user has made a valid decision for this question.
 
-        Selecting "Other…" requires non-empty text so an accidental click
-        cannot pass as an answer.
+        Selecting "Other…" requires non-empty text in the commentary box so an
+        accidental click cannot pass as an answer.
         """
         if self._other_btn.isChecked():
-            return bool(self._other_input.text().strip())
+            return bool(self._note.text().strip())
         return any(b.isChecked() for b in self._option_buttons)
 
     def answer(self) -> dict:
         chosen = [self._options[i].get("label", "") if isinstance(self._options[i], dict)
                   else str(self._options[i])
                   for i, b in enumerate(self._option_buttons) if b.isChecked()]
-        other_text = self._other_input.text().strip()
-        if self._other_btn.isChecked() and other_text:
-            chosen.append(other_text)
-        return {"selected": chosen, "note": self._note.text().strip()}
+        note_text = self._note.text().strip()
+        if self._other_btn.isChecked():
+            if note_text:
+                chosen.append(f"Other: {note_text}")
+            return {"selected": chosen, "note": ""}
+        return {"selected": chosen, "note": note_text}
 
 
 class AIQuestionDialog(QDialog):
