@@ -328,3 +328,42 @@ def test_history_tracker_lifecycle():
     assert len(h.turns()) == 2
     assert h.snapshot_at(1).files[1][1] == "r = 3;\n"
     assert h.snapshot_at(1).files[2][1] is None
+
+
+def test_isolated_eval_survives_child_sigsegv(tmp_path, monkeypatch):
+    """A SIGSEGV inside the evaluator child process returns a clean error dict
+    instead of crashing BelfrySCAD."""
+    import os
+    import pickle
+    from belfryscad.window.ai_eval_worker import (
+        _SubprocessBody, _SubprocessColoredBody, _SubprocessMesh,
+        run_isolated_eval,
+    )
+
+    # Create a tiny helper module in tmp_path that simulates a C++ SIGSEGV.
+    crash_mod = tmp_path / "fake_segv_worker.py"
+    crash_mod.write_text(
+        "import os, signal\nos.kill(os.getpid(), signal.SIGSEGV)\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "test.scad"
+    entry.write_text("cube(1);\n", encoding="utf-8")
+
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}:{os.environ.get('PYTHONPATH', '')}")
+    res = run_isolated_eval(str(entry), worker_module="fake_segv_worker")
+    assert res["ok"] is False
+    assert "SIGSEGV" in res["error"]
+    assert res["bodies"] == []
+
+    # Verify _SubprocessColoredBody round-trips through pickle cleanly.
+    mesh = _SubprocessMesh(
+        vert_properties=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+        tri_verts=[[0, 1, 2]],
+        run_original_id=[1],
+        run_index=[0, 3],
+    )
+    cb = _SubprocessColoredBody(body=_SubprocessBody(mesh), color=(1.0, 0.0, 0.0, 1.0))
+    rt = pickle.loads(pickle.dumps(cb))
+    assert not rt.body.is_empty()
+    assert len(rt.body.to_mesh().tri_verts) == 1
+    assert rt.color == (1.0, 0.0, 0.0, 1.0)
