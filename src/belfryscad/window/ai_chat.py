@@ -20,8 +20,8 @@ from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
 from belfryscad.settings import app_settings
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QTextCursor
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QHBoxLayout, QLabel, QPlainTextEdit,
-    QPushButton, QTextBrowser, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
+    QPlainTextEdit, QPushButton, QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from belfryscad.window.ai_providers import (
@@ -41,8 +41,8 @@ from belfryscad.window.ai_secrets import get_api_key
 from belfryscad.window.ai_tools import (
     MODE_ACCEPT, MODE_AUTO, MODE_LABELS, MODE_MANUAL, MODE_PLAN, MODES,
     TRIGGER_RENDER,
-    SYSTEM_PROMPT, TOOLS, AIToolContext, Followup, Proposal, ToolImage,
-    run_tool,
+    SYSTEM_PROMPT, TOOLS, AIToolContext, Followup, HistoryTracker, Proposal,
+    ToolImage, TurnSnapshot, run_tool,
 )
 from belfryscad.window.console import ConsoleWidget
 
@@ -665,6 +665,154 @@ class DiffReviewDialog(QDialog):
         self.close()
 
 
+class HistoryRewindDialog(QDialog):
+    """Non-modal turn-by-turn diff & rewind viewer for AI edits, manual edits,
+    and disk reloads. Lets the user inspect changes per turn (or cumulative
+    from baseline), revert files to any prior turn, or rewind both AI
+    conversation state and files to that turn."""
+
+    revert_files_requested = Signal(int)     # turn_index
+    rewind_all_requested = Signal(int)       # turn_index
+
+    def __init__(self, history: HistoryTracker, parent=None):
+        super().__init__(parent)
+        self._history = history
+        self.setWindowTitle("AI History — Diff & Rewind")
+        self.resize(840, 580)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(QLabel("Point in history:"))
+        self._turn_combo = QComboBox()
+        self._turn_combo.currentIndexChanged.connect(self._render_selected_turn)
+        top.addWidget(self._turn_combo, 1)
+
+        self._cumulative = QCheckBox("Compare against initial baseline")
+        self._cumulative.toggled.connect(self._render_selected_turn)
+        top.addWidget(self._cumulative)
+        layout.addLayout(top)
+
+        self._meta_label = QLabel()
+        self._meta_label.setWordWrap(True)
+        layout.addWidget(self._meta_label)
+
+        self._tabs = QTabWidget()
+        layout.addWidget(self._tabs, 1)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        self._revert_btn = QPushButton("Revert Files to Here")
+        self._revert_btn.setToolTip(
+            "Restore the tracked editor buffers to this snapshot (leaves AI chat intact).")
+        self._revert_btn.clicked.connect(self._on_revert_files)
+        buttons.addWidget(self._revert_btn)
+
+        self._rewind_btn = QPushButton("Rewind AI & Files to Here")
+        self._rewind_btn.setToolTip(
+            "Restore the tracked editor buffers AND rewind the AI conversation back to this point.")
+        self._rewind_btn.clicked.connect(self._on_rewind_all)
+        buttons.addWidget(self._rewind_btn)
+
+        close_btn = QPushButton("Close")
+        close_btn.clicked.connect(self.close)
+        buttons.addWidget(close_btn)
+        layout.addLayout(buttons)
+
+        self.refresh(select_latest=True)
+
+    def _selected_turn_index(self) -> int:
+        data = self._turn_combo.currentData()
+        return int(data) if data is not None else 0
+
+    def refresh(self, *, select_latest: bool = False):
+        turns = self._history.turns()
+        if len(turns) <= 1:
+            self.close()
+            return
+        prev_idx = self._selected_turn_index() if self._turn_combo.count() else None
+        self._turn_combo.blockSignals(True)
+        self._turn_combo.clear()
+        for t in turns:
+            self._turn_combo.addItem(f"{t.index}. {t.label}", t.index)
+        if select_latest or prev_idx is None or prev_idx >= len(turns):
+            self._turn_combo.setCurrentIndex(len(turns) - 1)
+        else:
+            self._turn_combo.setCurrentIndex(prev_idx)
+        self._turn_combo.blockSignals(False)
+        self._render_selected_turn()
+
+    def _render_selected_turn(self):
+        turn_idx = self._selected_turn_index()
+        snap = self._history.snapshot_at(turn_idx)
+        self._tabs.clear()
+        if snap is None:
+            return
+        turns = self._history.turns()
+        is_latest = (turn_idx == len(turns) - 1)
+        self._revert_btn.setEnabled(not is_latest)
+        self._rewind_btn.setEnabled(not is_latest)
+
+        if turn_idx == 0:
+            self._meta_label.setText(
+                "<b>Initial (pre-AI)</b> — original buffer state before any AI edits. "
+                "Choose Revert or Rewind below to restore everything to this baseline."
+            )
+            for tab_id, (name, text, _opened) in snap.files.items():
+                view = QTextBrowser()
+                if text is None:
+                    view.setPlainText("(This file did not exist before the AI created it.)")
+                else:
+                    view.setPlainText(text)
+                view.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
+                self._tabs.addTab(view, name or "script")
+            return
+
+        cum = self._cumulative.isChecked()
+        summaries = "; ".join(snap.summaries) if snap.summaries else ""
+        mode_note = "cumulative from Initial" if cum else f"changes from step {turn_idx - 1}"
+        self._meta_label.setText(
+            f"<b>{escape(snap.label)}</b> ({mode_note})"
+            + (f"<br><i>{escape(summaries)}</i>" if summaries else "")
+        )
+
+        changed_ids = self._history.files_changed_in_turn(turn_idx, cumulative=cum)
+        if not changed_ids:
+            view = QTextBrowser()
+            view.setPlainText("(No file differences for this comparison.)")
+            self._tabs.addTab(view, "No changes")
+            return
+
+        base_idx = 0 if cum else turn_idx - 1
+        base_snap = self._history.snapshot_at(base_idx)
+        for tab_id in changed_ids:
+            name, cur_text, _opened = snap.files[tab_id]
+            prev_text = base_snap.files.get(tab_id, ("", None, False))[1] if base_snap else None
+            diff_text = self._history.diff_for(turn_idx, tab_id, cumulative=cum)
+            view = QTextBrowser()
+            if diff_text:
+                view.setHtml(diff_to_html(diff_text, view.palette().base().color()))
+            elif cur_text is None:
+                view.setPlainText("(Tab removed / closed at this point.)")
+            else:
+                view.setPlainText("(No textual diff.)")
+            view.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
+            tab_label = name or "script"
+            if prev_text is None and cur_text is not None:
+                tab_label = f"{tab_label} (new)"
+            elif cur_text is None:
+                tab_label = f"{tab_label} (removed)"
+            self._tabs.addTab(view, tab_label)
+
+    def _on_revert_files(self):
+        self.revert_files_requested.emit(self._selected_turn_index())
+
+    def _on_rewind_all(self):
+        self.rewind_all_requested.emit(self._selected_turn_index())
+
+
 # Text-ish files are inlined into the message rather than attached: no
 # provider takes arbitrary bytes, but every one of them reads text. The
 # extension decides how the fence is labelled, nothing more.
@@ -819,6 +967,8 @@ class AIChatPane(QWidget):
 
     proposal_accepted = Signal(object)   # Proposal
     proposal_rejected = Signal(object)
+    # Emitted when the user reverts/rewinds files to a TurnSnapshot.
+    restore_snapshot_requested = Signal(object)  # TurnSnapshot
     # Emitted when the user sends a message; MainWindow answers by building a
     # fresh AIToolContext on the GUI thread and calling start_turn().
     send_requested = Signal(str)
@@ -826,11 +976,20 @@ class AIChatPane(QWidget):
     # viewport can show a clear working indicator even when this dock is hidden.
     busy_changed = Signal(bool)
 
+    # Set by MainWindow: (tab_id: int) -> (filename, live_text) or None.
+    tab_state_provider = None
+    # Optional callable () -> bool checked before sending a user message.
+    before_send_check = None
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._messages: list[ChatMessage] = []
         self._entries: list[tuple[str, str]] = []
         self._pending: list[Proposal] = []
+        self._history = HistoryTracker()
+        self._reloaded_tabs: set[int] = set()
+        self._pending_system_reminders: list[str] = []
+        self._history_dialog: HistoryRewindDialog | None = None
         self._thread: QThread | None = None
         self._worker: _AIWorker | None = None
         self._cancel = threading.Event()
@@ -876,19 +1035,6 @@ class AIChatPane(QWidget):
         self._provider.currentIndexChanged.connect(self._on_provider_changed)
         top.addWidget(self._provider)
 
-        self._mode = QComboBox()
-        for m in MODES:
-            self._mode.addItem(MODE_LABELS[m], m)
-        mi = self._mode.findData(s.value("ai/mode", MODE_MANUAL))
-        self._mode.setCurrentIndex(mi if mi >= 0 else 1)
-        self._mode.setToolTip(
-            "Plan: describe changes only.\n"
-            "Manual: review every change as a diff.\n"
-            "Accept Edits: apply changes immediately.\n"
-            "Auto: apply changes and let follow-ups keep looping.")
-        self._mode.currentIndexChanged.connect(self._on_mode_changed)
-        top.addWidget(self._mode)
-
         top.addStretch()
         self._clear_btn = QPushButton("Clear")
         self._clear_btn.clicked.connect(self._clear_conversation)
@@ -932,6 +1078,24 @@ class AIChatPane(QWidget):
         review.addWidget(self._review_btn)
         self._review_bar.hide()
         layout.addWidget(self._review_bar)
+
+        # History / Rewind bar: shown whenever the AI has modified or created
+        # any files in this session. One button opens turn-by-turn diffs and
+        # explicit Revert / Rewind actions.
+        self._history_bar = QWidget()
+        h_row = QHBoxLayout(self._history_bar)
+        h_row.setContentsMargins(0, 0, 0, 0)
+        h_row.setSpacing(6)
+        self._history_label = QLabel()
+        self._history_label.setWordWrap(True)
+        h_row.addWidget(self._history_label, 1)
+        self._history_btn = QPushButton("Diff / Rewind…")
+        self._history_btn.setToolTip(
+            "Inspect turn-by-turn diffs and revert files or rewind the AI to an earlier point.")
+        self._history_btn.clicked.connect(self._show_history_dialog)
+        h_row.addWidget(self._history_btn)
+        self._history_bar.hide()
+        layout.addWidget(self._history_bar)
 
         # Pending follow-up: always visible and always cancellable, so a
         # model that schedules itself can never do so behind the user's back.
@@ -1099,6 +1263,8 @@ class AIChatPane(QWidget):
         text = self._input.toPlainText().strip()
         if not text and not self._attachments:
             return
+        if self.before_send_check is not None and not self.before_send_check():
+            return
         self._input.clear()
         self._followup_chain = 0     # user is engaged again
         shown, sent, images = self._compose(text, self._take_attachments())
@@ -1204,9 +1370,23 @@ class AIChatPane(QWidget):
                 mode=self.mode(),
             )
         self._logger.log("user", text=user_text, image_count=len(images))
+        # Detect any manual hand-edits or disk reloads since the last turn
+        # before starting this turn, record them in history, and inform the AI.
+        reminders = self._collect_manual_change_reminders()
+        # Capture pre-turn conversation lengths so rewinding to Initial / an
+        # earlier turn cleanly drops this turn's messages and transcript entry.
+        pre_msg_count = len(self._messages)
+        pre_entry_count = max(0, len(self._entries) - 1)
+        self._history.begin_ai_turn(user_text, pre_msg_count, pre_entry_count)
+
         meter = _build_turn_meter(
             ctx, self.mode(), self._context_tokens, self._context_exact)
-        prompt_text = f"{meter}\n\n{user_text}" if cli_session is None else user_text
+        reminder_block = ("\n".join(reminders) + "\n\n") if reminders else ""
+        prompt_text = (
+            f"{meter}\n\n{reminder_block}{user_text}"
+            if cli_session is None
+            else f"{reminder_block}{user_text}"
+        )
         self._messages.append(ChatMessage(role="user", text=prompt_text, images=images))
         # `images` is used again below, for the CLI transports -- they are
         # handed the turn's text directly and never see self._messages.
@@ -1512,11 +1692,145 @@ class AIChatPane(QWidget):
             self._say("Follow-up canceled.")
 
     def mode(self) -> str:
-        return self._mode.currentData() or MODE_MANUAL
+        # Edits always land directly in live unsaved buffers with turn-by-turn
+        # Diff / Rewind history, so separate modes are unnecessary.
+        return MODE_AUTO
 
-    def _on_mode_changed(self):
-        app_settings().setValue("ai/mode", self.mode())
-        self._say(f"Mode: {MODE_LABELS[self.mode()]}.")
+    def note_tab_reloaded(self, tab_id: int):
+        """Called by MainWindow when a tab is reloaded from disk."""
+        if tab_id in self._history.tracked_tab_ids():
+            self._reloaded_tabs.add(tab_id)
+
+    def record_ai_file_change(self, tab_id: int, filename: str,
+                              text_before: str | None, text_after: str,
+                              summary: str = "", *, opened_by_ai: bool = False):
+        self._history.record_ai_file_change(
+            tab_id, filename, text_before, text_after,
+            summary=summary, opened_by_ai=opened_by_ai)
+        self._refresh_history_bar()
+
+    def _collect_manual_change_reminders(self) -> list[str]:
+        reminders = list(self._pending_system_reminders)
+        self._pending_system_reminders.clear()
+        if self.tab_state_provider is None or not self._history.tracked_tab_ids():
+            return reminders
+        changes: list[tuple[int, str, str | None, bool]] = []
+        edited_names: list[str] = []
+        reloaded_names: list[str] = []
+        for tab_id in self._history.tracked_tab_ids():
+            state = self.tab_state_provider(tab_id)
+            prev = self._history.latest_file_state(tab_id)
+            if prev is None:
+                continue
+            prev_name, prev_text, _opened = prev
+            live_name = state[0] if state is not None else prev_name
+            live_text = state[1] if state is not None else None
+            reloaded = tab_id in self._reloaded_tabs
+            self._reloaded_tabs.discard(tab_id)
+            if live_text != prev_text:
+                changes.append((tab_id, live_name, live_text, reloaded))
+                if reloaded:
+                    reloaded_names.append(live_name or "script")
+                else:
+                    edited_names.append(live_name or "script")
+        if changes:
+            snap = self._history.record_manual_change(
+                changes,
+                message_count=len(self._messages),
+                entry_count=max(0, len(self._entries) - 1),
+            )
+            if snap is not None:
+                self._refresh_history_bar()
+            parts: list[str] = []
+            if reloaded_names:
+                parts.append(f"reloaded {', '.join(reloaded_names)} from disk")
+            if edited_names:
+                parts.append(f"manually edited {', '.join(edited_names)}")
+            if parts:
+                reminders.append(
+                    f"[System reminder: The user {' and '.join(parts)} since the last turn. "
+                    "Re-read the open tab(s) before making further edits.]"
+                )
+        return reminders
+
+    def _refresh_history_bar(self):
+        if not self._history.has_changes():
+            self._history_bar.hide()
+        else:
+            self._history_label.setText(self._history.summary_label())
+            self._history_bar.show()
+        if self._history_dialog is not None:
+            self._history_dialog.refresh()
+
+    def _show_history_dialog(self):
+        # Capture any pending manual edits right before opening the diff viewer
+        # so the user sees their own edits as the latest step too.
+        self._collect_manual_change_reminders_for_view()
+        if not self._history.has_changes():
+            return
+        if self._history_dialog is not None:
+            self._history_dialog.refresh(select_latest=True)
+            self._history_dialog.show()
+            self._history_dialog.raise_()
+            self._history_dialog.activateWindow()
+            return
+        dlg = HistoryRewindDialog(self._history, self)
+        self._history_dialog = dlg
+        dlg.revert_files_requested.connect(self._on_revert_files_to_turn)
+        dlg.rewind_all_requested.connect(self._on_rewind_all_to_turn)
+        dlg.finished.connect(lambda _=0: setattr(self, "_history_dialog", None))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _collect_manual_change_reminders_for_view(self):
+        """Sync any manual edits into history before opening Diff / Rewind,
+        keeping the system reminder queued for the next AI turn."""
+        rems = self._collect_manual_change_reminders()
+        if rems:
+            self._pending_system_reminders.extend(rems)
+
+    def _on_revert_files_to_turn(self, turn_idx: int):
+        snap = self._history.snapshot_at(turn_idx)
+        if snap is None:
+            return
+        self.restore_snapshot_requested.emit(snap)
+        # Record the revert as a new step in history (conversation stays intact)
+        # and queue a system reminder so the AI knows files were reverted.
+        changes = [
+            (tid, name, text, False)
+            for tid, (name, text, _opened) in snap.files.items()
+        ]
+        self._history.record_manual_change(
+            changes,
+            message_count=len(self._messages),
+            entry_count=len(self._entries),
+            custom_label=f"Reverted files to step {turn_idx} ({snap.label})",
+        )
+        self._pending_system_reminders.append(
+            f"[System reminder: The user reverted files back to step {turn_idx} "
+            f"({snap.label}). Re-read the open tab(s) before making further edits.]"
+        )
+        self._say(f"Reverted files to step {turn_idx} ({snap.label}).")
+        self._refresh_history_bar()
+
+    def _on_rewind_all_to_turn(self, turn_idx: int):
+        if self._streaming:
+            self._cancel_turn()
+        snap = self._history.snapshot_at(turn_idx)
+        if snap is None:
+            return
+        self.restore_snapshot_requested.emit(snap)
+        self._history.rewind_to(turn_idx)
+        self._messages = self._messages[:snap.message_count]
+        self._entries = self._entries[:snap.entry_count]
+        self._pending_system_reminders.clear()
+        self._reloaded_tabs.clear()
+        self._scratchpad.reset()
+        self._reply_text = ""
+        self._render_transcript()
+        self._say(f"Rewound AI & files to step {turn_idx} ({snap.label}).")
+        self._refresh_history_bar()
 
     @Slot(object)
     def _on_proposal(self, proposal: Proposal):
@@ -1528,16 +1842,15 @@ class AIChatPane(QWidget):
         # point at which the model actually did something, and a run
         # watching only stdout would otherwise see it fall silent.
         self._echo("proposal", f"{proposal.summary or proposal.kind} ({target})")
-        if self.mode() in (MODE_ACCEPT, MODE_AUTO):
-            # Applied straight away, but still through the editor's normal
-            # edit path -- so Undo takes it back like any other change.
+        if proposal.kind != "test_edit":
+            # Applied straight to live unsaved editor buffers (never to disk),
+            # with pre-AI snapshots tracked by _checkpoints for Diffs/Keep/Revert.
             self._say(f"Applied: {proposal.summary} ({target})")
             self.proposal_accepted.emit(proposal)
             if self._proposal_gate is not None:
                 self._proposal_gate.resolve(proposal, "accept")
             return
-        # One transcript line only -- the diff itself goes in the review
-        # dialog, not into the conversation.
+        # .scadtest edits write directly to disk, so keep explicit review.
         self._say(f"Proposed: {proposal.summary} ({target})")
         self._pending.append(proposal)
         self._refresh_review_bar()
@@ -1578,6 +1891,8 @@ class AIChatPane(QWidget):
             text, self._reply_text = self._reply_text, ""
             self._entries.append(("assistant", text))
             self._render_transcript()
+        self._history.finalize_ai_turn(len(self._messages), len(self._entries))
+        self._refresh_history_bar()
         thread, worker = self._thread, self._worker
         self._thread = self._worker = None
         if thread is not None:
@@ -1655,12 +1970,17 @@ class AIChatPane(QWidget):
             self._cancel_turn()
         if self._review_dialog is not None:
             self._review_dialog.close()   # its finished handler clears the ref
+        if self._history_dialog is not None:
+            self._history_dialog.close()
         # The CLI holds the conversation, so clearing here means ending it.
         self._stop_cli_session()
         self._cancel_followup()
         self._followup_chain = 0
         self._messages.clear()
         self._entries.clear()
+        self._history.reset()
+        self._reloaded_tabs.clear()
+        self._pending_system_reminders.clear()
         self._context_tokens = 0
         self._context_exact = False
         self._last_proposal_at = 0.0
@@ -1669,4 +1989,5 @@ class AIChatPane(QWidget):
         self._reply_text = ""
         self._pending.clear()
         self._refresh_review_bar()
+        self._refresh_history_bar()
         self._transcript.clear()

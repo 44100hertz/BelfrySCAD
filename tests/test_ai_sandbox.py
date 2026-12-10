@@ -216,3 +216,115 @@ def test_extensions_doc_and_openscad_compat_prompt(tmp_path, monkeypatch):
     assert "Language-Extensions" in r_list.text
     r_page = sp.run("cad.wiki('Language-Extensions')", _ctx(tmp_path))
     assert "## alpha_wrap" in r_page.text
+
+
+def test_scratch_workspace_nested_overlay_preserves_siblings(tmp_path):
+    """Overriding a file in a subdirectory keeps untouched siblings symlinked."""
+    from pathlib import Path
+    from belfryscad.window.ai_tools import ScratchScadWorkspace
+
+    (tmp_path / "common.scad").write_text("w = 10;", encoding="utf-8")
+    parts = tmp_path / "parts"
+    parts.mkdir()
+    (parts / "port.scad").write_text("module port() { cube(1); }", encoding="utf-8")
+    (parts / "driver.scad").write_text("module driver() { sphere(2); }", encoding="utf-8")
+    main_file = tmp_path / "tub.scad"
+    main_file.write_text("use <parts/port.scad>; use <parts/driver.scad>;", encoding="utf-8")
+
+    with ScratchScadWorkspace(
+        "use <parts/port.scad>; use <parts/driver.scad>;",
+        near_path=str(main_file),
+        extra_files={"parts/port.scad": "module port() { cube(99); }"},
+    ) as ws:
+        root = Path(ws.entry_path).parent
+        assert (root / "common.scad").is_symlink()
+        assert (root / "parts" / "driver.scad").is_symlink()
+        assert not (root / "parts" / "port.scad").is_symlink()
+        assert "cube(99)" in (root / "parts" / "port.scad").read_text(encoding="utf-8")
+        assert ws.overlay_paths["parts/port.scad"] == str(root / "parts" / "port.scad")
+    # Original on disk untouched.
+    assert "cube(1)" in (parts / "port.scad").read_text(encoding="utf-8")
+
+
+def test_collect_unsaved_overlays(tmp_path):
+    from belfryscad.window.ai_tools import collect_unsaved_overlays
+
+    other_proj = tmp_path / "other"
+    other_proj.mkdir()
+    proj = tmp_path / "speaker"
+    proj.mkdir()
+    sub = proj / "parts"
+    sub.mkdir()
+
+    tub = proj / "tub.scad"
+    port = proj / "port.scad"
+    clean = proj / "clean.scad"
+    nested = sub / "brace.scad"
+    outside = other_proj / "outside.scad"
+
+    tabs = [
+        (1, str(tub), None, None, True, "// active tab"),
+        (2, str(port), None, None, True, "// dirty port"),
+        (3, str(clean), None, None, False, "// clean file"),
+        (4, str(nested), None, None, True, "// nested dirty"),
+        (5, str(outside), None, None, True, "// outside project"),
+        (6, None, "port_v2.scad", str(tub), True, "// new AI draft"),
+        (7, None, "port.scad", str(tub), True, "// shadowed by real dirty port"),
+        (8, None, "unrelated.scad", str(outside), True, "// draft for other project"),
+    ]
+
+    ov = collect_unsaved_overlays(tabs, near_path=str(tub), exclude_tab_id=1)
+    assert set(ov.keys()) == {"port.scad", "parts/brace.scad", "port_v2.scad"}
+    assert ov["port.scad"] == ("// dirty port", 2)
+    assert ov["parts/brace.scad"] == ("// nested dirty", 4)
+    assert ov["port_v2.scad"] == ("// new AI draft", 6)
+
+
+def test_history_tracker_lifecycle():
+    from belfryscad.window.ai_tools import HistoryTracker
+
+    h = HistoryTracker()
+    assert not h
+    assert h.summary_label() == ""
+
+    # Turn 1: AI edits port.scad twice in the same turn.
+    h.begin_ai_turn("round the port corners", message_count=0, entry_count=0)
+    h.record_ai_file_change(1, "port.scad", "r = 1;\n", "r = 2;\n", "first tweak", opened_by_ai=True)
+    h.record_ai_file_change(1, "port.scad", "r = 2;\n", "r = 3;\n", "second tweak")
+    h.finalize_ai_turn(message_count=4, entry_count=2)
+
+    assert h.has_changes()
+    assert len(h.turns()) == 2
+    assert h.turns()[0].label == "Initial (pre-AI)"
+    assert h.turns()[0].files[1] == ("port.scad", "r = 1;\n", True)
+    assert h.turns()[1].files[1] == ("port.scad", "r = 3;\n", True)
+    assert h.turns()[1].message_count == 4
+    diff_t1 = h.diff_for(1, 1)
+    assert "-r = 1;" in diff_t1 and "+r = 3;" in diff_t1
+
+    # Manual edit by user between turns.
+    snap_m = h.record_manual_change([(1, "port.scad", "r = 4;\n", False)], message_count=4, entry_count=2)
+    assert snap_m is not None
+    assert snap_m.kind == "manual"
+    assert snap_m.index == 2
+    assert "-r = 3;" in h.diff_for(2, 1, cumulative=False)
+    assert "-r = 1;" in h.diff_for(2, 1, cumulative=True)
+    assert "+r = 4;" in h.diff_for(2, 1, cumulative=True)
+
+    # Disk reload of port.scad + Turn 3 AI adds a new draft tab.
+    snap_r = h.record_manual_change([(1, "port.scad", "r = 1;\n", True)], message_count=4, entry_count=2)
+    assert snap_r is not None and snap_r.kind == "reload"
+
+    h.begin_ai_turn("try a draft", message_count=6, entry_count=3)
+    h.record_ai_file_change(2, "port_v2.scad", None, "cube(5);\n", "new draft", opened_by_ai=True)
+    h.finalize_ai_turn(message_count=10, entry_count=5)
+    assert h.turns()[0].files[2] == ("port_v2.scad", None, True)
+    assert h.files_changed_in_turn(4) == [2]
+    assert "+cube(5);" in h.diff_for(4, 2)
+
+    # Rewind back to Turn 1 drops manual/reload/Turn 3.
+    rewound = h.rewind_to(1)
+    assert rewound is not None and rewound.index == 1
+    assert len(h.turns()) == 2
+    assert h.snapshot_at(1).files[1][1] == "r = 3;\n"
+    assert h.snapshot_at(1).files[2][1] is None

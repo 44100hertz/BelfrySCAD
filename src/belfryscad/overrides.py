@@ -47,5 +47,10 @@ def is_override_warning(msg: str) -> bool:
     return first is not None and int(m.group(2)) >= first
 
 
+def register_appended(path: str, first_line: int) -> None:
+    """Record where appended override lines begin in a temp file."""
+    _appended_from[os.path.realpath(path)] = first_line
+
+
 def forget(path) -> None:
     _appended_from.pop(os.path.realpath(path), None)

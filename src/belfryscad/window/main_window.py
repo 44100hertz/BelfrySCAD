@@ -677,11 +677,13 @@ class _RenderCallback(QObject):
     thread boundary and uses QueuedConnection, routing all slots to the main thread.
     """
 
-    def __init__(self, main_window, file_tab, render_id: int, parent=None):
+    def __init__(self, main_window, file_tab, render_id: int, parent=None,
+                 overlay_tabs: dict | None = None):
         super().__init__(parent)
         self._mw = main_window
         self._file_tab = file_tab
         self._render_id = render_id
+        self._overlay_tabs = dict(overlay_tabs or {})
         self._repeat_blocks: dict[int, int] = {}   # repeat id -> console block
         self._landed = False                      # on_finished ran: no error
         self._error_text = ""                     # parse/eval error if render failed
@@ -724,6 +726,14 @@ class _RenderCallback(QObject):
     def on_tmp_path(self, path: str):
         if self._render_id == self._mw._render_id:
             self._mw._register_temp_path(path, self._file_tab)
+
+    @Slot(object)
+    def on_overlay_paths(self, path_map: dict):
+        if self._render_id == self._mw._render_id:
+            for rel, tmp_path in (path_map or {}).items():
+                tab = self._overlay_tabs.get(rel)
+                if tab is not None:
+                    self._mw._register_temp_path(tmp_path, tab)
 
     @Slot(str)
     def on_parse_errored(self, captured: str):
@@ -790,18 +800,22 @@ class _RenderWorker(QObject):
     repeat_counts = Signal(object)       # {repeat id: copies not shown}, see _echo
     parse_errored = Signal(str)          # captured stdout; triggers editor error marking
     tmp_path_ready = Signal(str)         # temp .scad holding the live buffer, for label mapping
+    overlay_paths_ready = Signal(object) # {rel_path: temp_path} for unsaved sibling overlays
     ast_ready = Signal(object, object, str)   # (nodes, root_scope, parse_path) — emitted after successful parse
     finished = Signal(object, object, float, object, object, object, object, object)  # (bodies, id_to_node, elapsed_ms, final_vp, csg_tree, profile_result, geometry, export_name)
     done = Signal()                      # always emitted at end of run(), for thread cleanup
 
     def __init__(self, source: str, file_path, cancel: threading.Event, viewport_params: dict | None = None,
                  manifold_cache=None, profile: bool = False, max_warnings: int | None = None,
-                 keep_minuend_color: bool = False, near=None, appended: str = ""):
+                 keep_minuend_color: bool = False, near=None, appended: str = "",
+                 extra_files: dict[str, str] | None = None):
         super().__init__()
         self._source = source
         self._appended = appended     # Customizer values, see overrides.py
         self._file_path = file_path
         self._near = near or file_path
+        self._extra_files = dict(extra_files or {})
+        self._scratch_ws = None
         self._cancel = cancel
         self._viewport_params = viewport_params or {}
         self._manifold_cache = manifold_cache
@@ -953,8 +967,14 @@ class _RenderWorker(QObject):
             # The C++ evaluator reads the file at eval time, so the temp
             # file _do_render always writes the live buffer to must outlive
             # it -- clean it up here.
-            scad_temp.remove(self._tmp_path)
-            self._tmp_path = None
+            if self._scratch_ws is not None:
+                if self._scratch_ws.entry_path:
+                    overrides.forget(self._scratch_ws.entry_path)
+                self._scratch_ws.__exit__(None, None, None)
+                self._scratch_ws = None
+            else:
+                scad_temp.remove(self._tmp_path)
+                self._tmp_path = None
             self.done.emit()
 
     def _do_render(self):
@@ -972,8 +992,27 @@ class _RenderWorker(QObject):
         # goes in *that* file's own directory so relative use/include
         # statements still resolve (same convention as
         # belfryscad.headless's CLI -D handling, _prepare_source).
-        parse_path = self._tmp_path = overrides.write_temp(
-            self._source, self._appended, near=self._near)
+        if self._extra_files:
+            from belfryscad.window.ai_tools import ScratchScadWorkspace
+            if self._appended:
+                text = self._source + "\n"
+                combined = text + self._appended
+                first_override_line = text.count("\n") + 1
+            else:
+                combined = self._source
+                first_override_line = None
+            ws = ScratchScadWorkspace(
+                combined, near_path=self._near, extra_files=self._extra_files)
+            ws.__enter__()
+            self._scratch_ws = ws
+            parse_path = ws.entry_path
+            if first_override_line is not None:
+                overrides.register_appended(parse_path, first_override_line)
+            if ws.overlay_paths:
+                self.overlay_paths_ready.emit(dict(ws.overlay_paths))
+        else:
+            parse_path = self._tmp_path = overrides.write_temp(
+                self._source, self._appended, near=self._near)
         # Every position the evaluator reports (errors, warnings, profile
         # call sites) names this temp file rather than the tab, since that
         # is genuinely what it parsed. Announce it so the UI can show the
@@ -1639,9 +1678,14 @@ class MainWindow(QMainWindow):
         self._animate_dock.hide()
 
         # --- AI Chat dock (right, bottom — tabbed with Customizer/Animate) ---
+        self._live_unsaved_deps: bool = load_preference("render/liveUnsavedDeps", bool)
+        self._ai_unsaved_deps_prompted: bool = False
         self._ai_chat_pane = AIChatPane()
         self._ai_chat_pane.send_requested.connect(self._on_ai_send)
         self._ai_chat_pane.proposal_accepted.connect(self._on_ai_proposal_accepted)
+        self._ai_chat_pane.restore_snapshot_requested.connect(self._on_ai_restore_snapshot)
+        self._ai_chat_pane.tab_state_provider = self._ai_tab_state
+        self._ai_chat_pane.before_send_check = self._confirm_ai_live_unsaved_deps
         self._ai_chat_pane.busy_changed.connect(self._viewport.set_ai_busy)
 
         self._ai_chat_dock = QDockWidget("AI Chat", self)
@@ -2049,6 +2093,13 @@ class MainWindow(QMainWindow):
             design_menu, "Preview After &Drag",
             app_settings().value("previewAfterDrag", True, type=bool),
             lambda on: app_settings().setValue("previewAfterDrag", bool(on)))
+        self._act_live_unsaved_deps = self._add_checkable(
+            design_menu, "Use &Unsaved Buffers for include/use",
+            self._live_unsaved_deps,
+            self._set_live_unsaved_deps)
+        self._act_live_unsaved_deps.setToolTip(
+            "Resolve include/use against open unsaved editor buffers and draft tabs "
+            "instead of only on-disk files. Change startup default in Preferences → Render.")
         design_menu.addSeparator()
         # OpenSCAD's Reload and Preview, Preview and Render, and their keys.
         # Preview is the norm -- every automatic render is one -- and Render
@@ -3409,6 +3460,8 @@ class MainWindow(QMainWindow):
         idx = self._tabs.indexOf(tab)
         if idx >= 0:
             self._sync_tab_label(idx, tab)
+        if hasattr(self, "_ai_chat_pane"):
+            self._ai_chat_pane.note_tab_reloaded(tab.chat_id)
         self.log(f"Reloaded {Path(path).name}" + ("." if force else " (changed on disk)."))
         return True
 
@@ -4040,6 +4093,82 @@ class MainWindow(QMainWindow):
         else:
             then()
 
+    def _set_live_unsaved_deps(self, enabled: bool):
+        self._live_unsaved_deps = bool(enabled)
+        if hasattr(self, "_act_live_unsaved_deps"):
+            self._act_live_unsaved_deps.blockSignals(True)
+            self._act_live_unsaved_deps.setChecked(self._live_unsaved_deps)
+            self._act_live_unsaved_deps.blockSignals(False)
+
+    def _confirm_ai_live_unsaved_deps(self) -> bool:
+        """Before the first AI send while Use Unsaved Buffers for include/use
+        is off, ask the user whether to enable it so multi-file AI edits can
+        be previewed without saving over disk."""
+        if self._live_unsaved_deps or self._ai_unsaved_deps_prompted:
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Preview Unsaved Module Edits?")
+        box.setText(
+            "Enable <b>Use Unsaved Buffers for include/use</b> for this session?"
+        )
+        box.setInformativeText(
+            "AI edits stay in unsaved editor buffers (never written to disk). "
+            "With this setting on, assemblies automatically preview unsaved edits "
+            "to included/used files without overwriting your files on disk.\n\n"
+            "You can toggle it off anytime under Design → Use Unsaved Buffers for "
+            "include/use, or set the startup default in Preferences → Render."
+        )
+        enable_btn = box.addButton("Enable && Send", QMessageBox.ButtonRole.AcceptRole)
+        keep_off_btn = box.addButton("Keep Off && Send", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(enable_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is cancel_btn or clicked is None:
+            return False
+        self._ai_unsaved_deps_prompted = True
+        if clicked is enable_btn:
+            self._set_live_unsaved_deps(True)
+        return True
+
+    def _collect_unsaved_overlays(
+        self,
+        exclude_tab=None,
+        near_path: str | None = None,
+    ) -> tuple[dict[str, str], dict[str, "FileTab"]]:
+        """Collect unsaved/draft sibling tabs as relative `.scad` overlays so
+        `include`/`use` resolves against live in-memory buffers without
+        requiring a disk save. Only active when Design → Use Unsaved Buffers
+        for include/use is enabled."""
+        if not getattr(self, "_live_unsaved_deps", False):
+            return {}, {}
+        from belfryscad.window.ai_tools import collect_unsaved_overlays
+
+        descriptors = []
+        by_id: dict[int, FileTab] = {}
+        for i in range(self._tabs.count()):
+            t = self._tabs.widget(i)
+            if not isinstance(t, FileTab):
+                continue
+            by_id[t.chat_id] = t
+            descriptors.append((
+                t.chat_id,
+                t.file_path,
+                t.suggested_name,
+                t.resolve_near,
+                bool(t.editor.document().isModified()),
+                t.editor.toPlainText(),
+            ))
+        raw = collect_unsaved_overlays(
+            descriptors,
+            near_path=near_path,
+            exclude_tab_id=exclude_tab.chat_id if exclude_tab is not None else None,
+        )
+        extra_files = {rel: text for rel, (text, _tid) in raw.items()}
+        overlay_tabs = {rel: by_id[tid] for rel, (_text, tid) in raw.items() if tid in by_id}
+        return extra_files, overlay_tabs
+
     def _render(self, tab=None, profile: bool = False, reframe: bool = False, preview: bool = True):
         """`preview` is OpenSCAD's F5 against its F6: `$preview` is true and
         `#`/`%` objects are shown. Every automatic render is a Preview; a
@@ -4108,12 +4237,18 @@ class MainWindow(QMainWindow):
         self._set_render_busy(True)
 
         params = dict(self._viewport_params(), **{"$preview": preview})
+        extra_files, overlay_tabs = self._collect_unsaved_overlays(
+            exclude_tab=tab, near_path=tab.file_path or tab.resolve_near)
+        if extra_files:
+            self.log(f"Using unsaved buffer(s): {', '.join(sorted(extra_files))}")
         worker = _RenderWorker(source, tab.file_path, cancel, params, manifold_cache=self._csg_cache,
                                max_warnings=self._warning_limit(), profile=profile,
                                keep_minuend_color=load_preference("viewport/keepMinuendColor", bool),
                                near=tab.resolve_near,
-                               appended=overrides.assignments(tab.customizer_overrides))
-        callback = _RenderCallback(self, tab, render_id, parent=self)
+                               appended=overrides.assignments(tab.customizer_overrides),
+                               extra_files=extra_files)
+        callback = _RenderCallback(self, tab, render_id, parent=self,
+                                   overlay_tabs=overlay_tabs)
         thread = QThread(self)
         worker.moveToThread(thread)
 
@@ -4153,6 +4288,7 @@ class MainWindow(QMainWindow):
         worker.repeat_counts.connect(callback.on_repeat_counts)
         worker.parse_errored.connect(callback.on_parse_errored)
         worker.tmp_path_ready.connect(callback.on_tmp_path)
+        worker.overlay_paths_ready.connect(callback.on_overlay_paths)
         worker.ast_ready.connect(callback.on_ast_ready)
         worker.finished.connect(callback.on_finished)
         worker.done.connect(callback.on_done)
@@ -5290,6 +5426,7 @@ class MainWindow(QMainWindow):
     def _live_state_threadsafe(self, want_check: bool = False,
                                want_tabs: bool = False,
                                want_profile: bool = False,
+                               want_overlays_near: str | None = None,
                                timeout: float = 10) -> dict:
         """Called from the AI worker thread: the geometry summary and
         console as they are now, rather than as they were when the turn
@@ -5300,7 +5437,8 @@ class MainWindow(QMainWindow):
         from PySide6.QtCore import QMetaObject
         self._ai_state_request = {"done": threading.Event(), "result": None,
                                   "check": want_check, "tabs": want_tabs,
-                                  "profile": want_profile}
+                                  "profile": want_profile,
+                                  "overlays_near": want_overlays_near}
         QMetaObject.invokeMethod(self, "_service_ai_state_request",
                                  Qt.ConnectionType.QueuedConnection)
         if not self._ai_state_request["done"].wait(timeout):
@@ -5324,6 +5462,10 @@ class MainWindow(QMainWindow):
                 res["project_dirs"] = self._project_dirs()
             if req.get("profile"):
                 res["profile"] = self._profile_report()
+            if req.get("overlays_near") is not None:
+                ov, _tabs = self._collect_unsaved_overlays(
+                    near_path=req.get("overlays_near") or None)
+                res["overlays"] = ov
             req["result"] = res
         finally:
             # Set even if reading threw, or the worker blocks for the full
@@ -5860,9 +6002,17 @@ class MainWindow(QMainWindow):
                     "console": "", "geometry": "", "images": []}
 
         echo_lines: list[str] = []
+        merged_extra: dict[str, str] = {}
         try:
+            # Inherit unsaved open-tab buffers beneath explicit extra_files so
+            # scratch previews see live unsaved edits to sibling modules too.
+            live_ov = self._live_state_threadsafe(
+                want_overlays_near=near_path or "").get("overlays") or {}
+            merged_extra.update(live_ov)
+            if extra_files:
+                merged_extra.update(extra_files)
             with ScratchScadWorkspace(scad_source, near_path=near_path,
-                                      extra_files=extra_files) as ws:
+                                      extra_files=merged_extra or None) as ws:
                 if cancel is not None and cancel.is_set():
                     return {"ok": False, "error": "Canceled.",
                             "console": "", "geometry": "", "images": []}
@@ -6184,6 +6334,7 @@ class MainWindow(QMainWindow):
             if tab.editor.isReadOnly():
                 self.log("AI: that script is read-only; change not applied.")
                 return
+            live_before = tab.editor.toPlainText()
             if proposal.param_changes:
                 # Re-applied to the live buffer, not taken as finished text:
                 # the Customizer is the pane the user is most likely to be
@@ -6191,7 +6342,7 @@ class MainWindow(QMainWindow):
                 # the turn-start snapshot would put their values back.
                 from belfryscad.window.customizer import (
                     describe_parameters, write_back_value)
-                live = tab.editor.toPlainText()
+                live = live_before
                 have = {p["name"] for p in describe_parameters(live)}
                 missing = [n for n in proposal.param_changes if n not in have]
                 if missing:
@@ -6213,7 +6364,7 @@ class MainWindow(QMainWindow):
                 # user may have typed since, and rewriting only this span
                 # keeps whatever else they changed. A buffer that moved so
                 # far the anchor is gone refuses instead of guessing.
-                live = tab.editor.toPlainText()
+                live = live_before
                 found = live.count(proposal.anchor)
                 if found != 1:
                     self.log(
@@ -6227,24 +6378,127 @@ class MainWindow(QMainWindow):
                 tab.editor.replace_text(start, start + len(proposal.anchor),
                                         proposal.replacement or "")
             else:
-                tab.editor.replace_text(0, len(tab.editor.toPlainText()),
+                tab.editor.replace_text(0, len(live_before),
                                         proposal.new_content)
-            tab.editor.source_edited_externally.emit()
-            idx = self._tabs.indexOf(tab)
-            if idx >= 0:
-                self._tabs.setCurrentIndex(idx)
+            self._ai_chat_pane.record_ai_file_change(
+                tab.chat_id, tab.display_name(), live_before,
+                tab.editor.toPlainText(), proposal.summary)
+            prev_tab = self._current_tab()
+            if prev_tab is not None and prev_tab is not tab:
+                # Don't yank focus away from the active assembly (e.g. tub.scad)
+                # when a helper/library tab (e.g. port.scad) is edited -- re-render
+                # the active assembly so it picks up the unsaved overlay right away.
+                self._render(prev_tab)
+            else:
+                tab.editor.source_edited_externally.emit()
         else:
-            # New script: open it as an unsaved tab and let the user choose
-            # where it goes -- never write to disk unprompted.
+            prev_tab = self._current_tab()
+            prev_idx = self._tabs.currentIndex()
+            prev_near = (
+                (prev_tab.file_path or prev_tab.resolve_near)
+                if prev_tab is not None else None
+            )
+            # If the model targeted a filename that already exists in the
+            # project directory (e.g. `port.scad` when only `tub.scad` was
+            # open), open that real file into an unsaved buffer rather than
+            # creating an untitled duplicate -- so Diffs shows the true diff
+            # against disk and Save targets the real file.
+            existing_path = None
+            if proposal.filename and prev_near:
+                try:
+                    base_dir = Path(prev_near).resolve()
+                    if not base_dir.is_dir():
+                        base_dir = base_dir.parent
+                    cand = (base_dir / proposal.filename).resolve()
+                    if cand.is_file():
+                        existing_path = cand
+                except OSError:
+                    existing_path = None
+
+            if existing_path is not None:
+                resolved = str(existing_path)
+                already_open = None
+                for i in range(self._tabs.count()):
+                    t = self._tabs.widget(i)
+                    if t and t.file_path and str(Path(t.file_path).resolve()) == resolved:
+                        already_open = t
+                        break
+                if already_open is None:
+                    self.open_file_by_path(resolved, render=False)
+                    tab = self._current_tab()
+                else:
+                    tab = already_open
+                if tab is not None and not tab.editor.isReadOnly():
+                    live_before = tab.editor.toPlainText()
+                    tab.editor.replace_text(0, len(live_before), proposal.new_content)
+                    self._ai_chat_pane.record_ai_file_change(
+                        tab.chat_id, tab.display_name(), live_before,
+                        tab.editor.toPlainText(), proposal.summary,
+                        opened_by_ai=(already_open is None))
+                    # Stay on the user's active assembly tab (e.g. tub.scad)
+                    # and re-render it so the unsaved sibling buffer is visible
+                    # in 3D immediately.
+                    if prev_tab is not None and prev_tab is not tab:
+                        p_idx = self._tabs.indexOf(prev_tab)
+                        if p_idx >= 0:
+                            self._tabs.setCurrentIndex(p_idx)
+                        self._render(prev_tab)
+                    else:
+                        tab.editor.source_edited_externally.emit()
+                return
+
+            # Truly new script: open it as an unsaved draft tab anchored to
+            # the current project directory so include/use works both ways
+            # without writing to disk.
             self._new_document()
             tab = self._current_tab()
             if tab is not None:
                 tab.suggested_name = proposal.filename or None
+                tab.resolve_near = prev_near
                 tab.editor.setPlainText(proposal.new_content)
                 idx = self._tabs.indexOf(tab)
                 if idx >= 0:
                     self._sync_tab_label(idx, tab)
-                tab.editor.source_edited_externally.emit()
+                self._ai_chat_pane.record_ai_file_change(
+                    tab.chat_id, tab.display_name(), None,
+                    tab.editor.toPlainText(), proposal.summary,
+                    opened_by_ai=True)
+                if prev_tab is not None and proposal.filename and (
+                        Path(proposal.filename).name in prev_tab.editor.toPlainText()):
+                    p_idx = self._tabs.indexOf(prev_tab)
+                    if p_idx >= 0:
+                        self._tabs.setCurrentIndex(p_idx)
+                    self._render(prev_tab)
+                else:
+                    tab.editor.source_edited_externally.emit()
+
+    def _ai_tab_state(self, tab_id: int) -> tuple[str, str] | None:
+        tab = self._tab_by_chat_id(tab_id)
+        if tab is None:
+            return None
+        return tab.display_name(), tab.editor.toPlainText()
+
+    def _on_ai_restore_snapshot(self, snapshot):
+        """Restore tracked editor tabs to their exact state in `snapshot`
+        (a TurnSnapshot), closing tabs that did not exist at that point,
+        then re-render the current tab."""
+        changed = False
+        for tab_id, (_name, target_text, opened_by_ai) in snapshot.files.items():
+            tab = self._tab_by_chat_id(tab_id)
+            if tab is None:
+                continue
+            if target_text is None or (snapshot.index == 0 and opened_by_ai):
+                idx = self._tabs.indexOf(tab)
+                if idx >= 0:
+                    self._close_tab(idx, confirm=False)
+                    changed = True
+            else:
+                live = tab.editor.toPlainText()
+                if live != target_text:
+                    tab.editor.replace_text(0, len(live), target_text)
+                    changed = True
+        if changed:
+            self._render()
 
     def _edit_customizer_parameter(self, tab, word: str):
         """CodeEditor's "Edit Parameter '<word>'..." context-menu action --
