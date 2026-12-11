@@ -29,7 +29,7 @@ from pathlib import Path
 
 from belfryscad.window.ai_tools import (
     TOOLS, AIToolContext, ToolImage,
-    ask_user, bosl2_docs, check_geometry, debug_resume, debug_start,
+    active_tab, ask_user, bosl2_docs, check_geometry, debug_resume, debug_start,
     debug_state, debug_stop, describe_geometry, evaluate_expression,
     list_library_files, list_parameters, list_project_files, open_tabs,
     propose_new_script, propose_parameter_change, propose_script_edit,
@@ -100,26 +100,27 @@ class _CadHandle:
     def _tab_id(self, id: int | None) -> int:
         if id is not None:
             return int(id)
-        tabs = open_tabs(self._ctx)
-        if not tabs:
+        tab = active_tab(self._ctx)
+        if tab is None:
             raise ValueError("No open script tabs.")
-        return tabs[0].id
+        return tab.id
 
     # -- reading & searching ------------------------------------------------
 
     def tabs(self) -> list[dict]:
-        """Open .scad tabs: [{id, name, path, modified, lines}]."""
+        """Open .scad tabs: [{id, name, path, modified, active, lines}]."""
         return [
             {
                 "id": t.id, "name": t.name, "path": t.path,
-                "modified": t.modified, "lines": len(t.text.splitlines()),
+                "modified": t.modified, "active": t.active,
+                "lines": len(t.text.splitlines()),
             }
             for t in open_tabs(self._ctx)
         ]
 
     def read(self, id: int | None = None, start_line: int | None = None,
              end_line: int | None = None) -> str:
-        """Read an open script's live buffer (defaults to the first/active tab)."""
+        """Read an open script's live buffer (defaults to the active tab)."""
         return read_open_script(self._ctx, self._tab_id(id), start_line, end_line)
 
     def project_files(self) -> str:
@@ -237,6 +238,7 @@ class _CadHandle:
         projection: str = "orthographic",
         axes: bool = True,
         edges: bool = True,
+        check: bool = False,
         extra_files: dict[str, str] | None = None,
         id: int | None = None,
     ) -> dict:
@@ -244,19 +246,22 @@ class _CadHandle:
         `extra_files={"mod.scad": "..."}` for unsaved multi-file hierarchies)
         and capture viewport views WITHOUT modifying any open tab or Undo
         history. `views` accepts named views ('front','back','left','right',
-        'top','bottom','iso') and/or (azimuth, elevation) pairs."""
+        'top','bottom','iso') and/or (azimuth, elevation) pairs; pass `views=[]`
+        for a fast geometry/manifold probe without capturing images, and
+        `check=True` to include the full `check_mesh` / export-validity report."""
         fn = getattr(self._ctx, "preview_scad", None)
         if fn is None:
             return {"ok": False, "error": "preview_scad is not available in this session.",
-                    "console": "", "geometry": "", "views": []}
+                    "console": "", "geometry": "", "check": "", "views": []}
         near_path = None
         tabs = open_tabs(self._ctx)
         if id is not None:
             tab = next((t for t in tabs if t.id == int(id)), None)
             near_path = tab.path if tab else None
-        elif tabs:
-            near_path = tabs[0].path
-        ov = {"projection": projection, "axes": axes, "edges": edges}
+        else:
+            cur = active_tab(self._ctx)
+            near_path = cur.path if cur else None
+        ov = {"projection": projection, "axes": axes, "edges": edges, "check": bool(check)}
         view_list = ["iso"] if views is None else list(views)
         res = fn(scad_source, view_list, ov, extra_files, near_path, self._cancel)
         attached = []
@@ -264,13 +269,16 @@ class _CadHandle:
             img = ToolImage(data_b64=b64, mime="image/png", caption=cap)
             self._images.append(img)
             attached.append(f"[image #{len(self._images)} attached] {cap}")
-        return {
+        out = {
             "ok": bool(res.get("ok")),
             "error": res.get("error", ""),
             "console": res.get("console", ""),
             "geometry": res.get("geometry", ""),
             "views": attached,
         }
+        if check or res.get("check"):
+            out["check"] = res.get("check", "")
+        return out
 
     # -- debugger, tests & follow-ups ---------------------------------------
 
@@ -422,13 +430,14 @@ Azimuth convention: 0°=+X right, 90°=+Y back, 180°=-X left, 270°=-Y front.
 You have a persistent Python scratchpad (`run_python`) with `math`, `numpy` (`np`), `json`, `re`, and a `cad` API:
 - Read/search: `cad.tabs()`, `cad.read(id=None, start_line=None, end_line=None)`, `cad.project_files()`, `cad.read_project(path, ...)`, `cad.lib_files()`, `cad.search_lib(pattern, path="")`, `cad.read_lib(path, ...)`, `cad.bosl2(name="", topic="", tutorial="")`, `cad.wiki(page="")`, `cad.params(id=None)`
 - Edit (all edits are proposals): `cad.replace(old_text, new_text, summary, id=None)`, `cad.edit(new_content, summary, id=None)`, `cad.set_params(changes, summary, id=None)`, `cad.new_script(filename, content, summary)`
-- Render & inspect: `cad.render(id=None, profile=False, wait=15.0)` (waits up to 15s and returns `{{ok, error, console, geometry}}`), `cad.console()`, `cad.geometry()`, `cad.check()`, `cad.eval(expr, id=None)`, `cad.profile()`, `cad.view(view="iso", azimuth=None, elevation=None, projection="orthographic", axes=True, edges=None)`, `cad.preview_scad(scad_source, views=["iso"], projection="orthographic", axes=True, edges=True, extra_files=None, id=None)` (renders scratch `.scad` code — plus optional synthetic `extra_files={{"sub.scad": "..."}}` for unsaved `include`/`use` modules — and attaches views WITHOUT touching the user's open script)
+- Render & inspect: `cad.render(id=None, profile=False, wait=15.0)` (returns `{{ok, error, console, geometry}}`), `cad.console()`, `cad.geometry()`, `cad.check()` (per-part + merged STL-export manifold/watertight check), `cad.eval(expr, id=None)`, `cad.profile()`, `cad.view(view="iso", azimuth=None, elevation=None, projection="orthographic", axes=True, edges=None)`, `cad.preview_scad(scad_source, views=["iso"], projection="orthographic", axes=True, edges=True, check=False, extra_files=None, id=None)` (renders scratch `.scad` + optional `extra_files` without editing open tabs; pass `views=[], check=True` to batch-probe fixes in Python)
 - Debug/tests/follow-up: `cad.debug(cmd, id=None, breakpoints=None)`, `cad.tests(action="list"|"read"|"run"|"gaps"|"add"|"edit"|"delete", ...)`, `cad.followup(prompt, when="render", delay_seconds=0)`
 
 {ext_block}
 
 Guidelines:
-- Batch related reads, math/clearance checks, and `cad.replace(...)` proposals inside a single `run_python` call whenever practical. Variables persist across calls.
+- Batch related reads, math/clearance checks, and `cad.replace(...)` proposals inside a single `run_python` call whenever practical. Variables persist across calls. Calls with `id=None` target the currently active tab.
+- After finishing edits to a 3D model, run `cad.render()` and `cad.check()` to verify the merged STL-export mesh is a valid closed manifold solid before finishing.
 - Be bold with `cad.preview_scad(...)`: use it freely for cross-section cuts (`difference()` half-space slices), isolated modules, `%`-ghosted color clearance overlays, multi-file prototypes (`extra_files`), and pre-flighting candidate edits before proposing diffs. Prefer a 20ms visual section-cut check over burning thousands of tokens verifying 3D geometry purely analytically.
 - Once your changes are applied to the main model, feel free to highlight or isolate the modified part with `#` (transparent highlight) or `!` (show only) when it makes hand-inspection easier — and always remind the user which `#`/`!` modifier you left in and how to remove or move it to return to the prior view.
 - When adding or documenting Customizer parameters (top-level literal assignments): group them with `/* [TabName] */` (`/* [Hidden] */` hides derived variables, `/* [Global] */` shows on every tab), put the description on **only the single `// ...` line immediately above** the variable (no blank line between), and put the slider/dropdown constraint as a same-line trailing comment (`x = 5; // [min:step:max]`, `[min:max]`, `[max]`, `[a, b, c]`, or `[a:Label, b:Label]`).
@@ -460,6 +469,14 @@ MINIMAL_TOOLS: list[dict] = [
                 "code": {
                     "type": "string",
                     "description": "Python code to execute.",
+                },
+                "description": {
+                    "type": "string",
+                    "description": (
+                        "Optional 1-3 word label shown in the UI and edit history "
+                        "(e.g. 'read files', 'preview', 'update tub.scad', 'calculate'). "
+                        "Encouraged when modifying files; omit for quick reads/checks."
+                    ),
                 },
             },
             "required": ["code"],

@@ -132,6 +132,11 @@ def run_isolated_eval(
             with open(out_path, "rb") as f:
                 data = pickle.load(f)
             if isinstance(data, dict):
+                raw_bodies = data.get("bodies") or []
+                data["bodies"] = [
+                    _deserialize_body(b) if isinstance(b, dict) else b
+                    for b in raw_bodies
+                ]
                 return data
             return {
                 "ok": False,
@@ -153,29 +158,44 @@ def run_isolated_eval(
             pass
 
 
-def _serialize_body(cb) -> _SubprocessColoredBody | None:
+def _serialize_body(cb) -> dict | None:
+    """Convert a ColoredBody to a plain picklable dict (no custom classes, so
+    running this module as `__main__` never breaks unpickling in the parent)."""
     import numpy as np
 
     if cb.body.is_empty():
         return None
     mesh = cb.body.to_mesh()
-    sm = _SubprocessMesh(
-        vert_properties=np.array(mesh.vert_properties, dtype=np.float32, copy=True),
-        tri_verts=np.array(mesh.tri_verts, dtype=np.int32, copy=True),
-        run_original_id=np.array(mesh.run_original_id, dtype=np.int32, copy=True),
-        run_index=np.array(mesh.run_index, dtype=np.int32, copy=True),
-    )
     tri_colors = (
         np.array(cb.tri_colors, dtype=np.float32, copy=True)
         if getattr(cb, "tri_colors", None) is not None
         else None
     )
+    return {
+        "vert_properties": np.array(mesh.vert_properties, dtype=np.float32, copy=True),
+        "tri_verts": np.array(mesh.tri_verts, dtype=np.int32, copy=True),
+        "run_original_id": np.array(mesh.run_original_id, dtype=np.int32, copy=True),
+        "run_index": np.array(mesh.run_index, dtype=np.int32, copy=True),
+        "color": getattr(cb, "color", None),
+        "flat_preview": bool(getattr(cb, "flat_preview", False)),
+        "role": getattr(cb, "role", ""),
+        "tri_colors": tri_colors,
+    }
+
+
+def _deserialize_body(d: dict) -> _SubprocessColoredBody:
+    sm = _SubprocessMesh(
+        vert_properties=d["vert_properties"],
+        tri_verts=d["tri_verts"],
+        run_original_id=d["run_original_id"],
+        run_index=d["run_index"],
+    )
     return _SubprocessColoredBody(
         body=_SubprocessBody(sm),
-        color=getattr(cb, "color", None),
-        flat_preview=bool(getattr(cb, "flat_preview", False)),
-        role=getattr(cb, "role", ""),
-        tri_colors=tri_colors,
+        color=d.get("color"),
+        flat_preview=bool(d.get("flat_preview", False)),
+        role=d.get("role", ""),
+        tri_colors=d.get("tri_colors"),
     )
 
 

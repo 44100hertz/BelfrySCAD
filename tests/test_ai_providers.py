@@ -723,3 +723,42 @@ class TestUsageAndTokenEstimates:
         assert ai_providers.format_token_count(850, exact=False) == "~850 tok"
         assert ai_providers.format_token_count(2100, exact=False) == "~2.1k tok"
         assert ai_providers.format_token_count(18400, exact=True) == "18.4k tok"
+
+
+class TestCompaction:
+    def test_format_messages_strips_reasoning_and_images_and_truncates_tools(self):
+        msgs = [
+            ChatMessage(role="user", text="Make a 40mm port", images=[("b64data", "image/png")]),
+            ChatMessage(
+                role="assistant",
+                text="Checking the script.",
+                reasoning="SECRET_LONG_CHAIN_OF_THOUGHT" * 50,
+                tool_calls=[ToolCall("c1", "run_python", {"code": "print(1)"})],
+            ),
+            ChatMessage(role="tool", text="HEAD " + ("x" * 5000) + " TAIL",
+                        tool_call_id="c1", tool_name="run_python"),
+            ChatMessage(role="user", text="Attached viewport image #1: Front",
+                        images=[("img2", "image/png")], synthetic=True),
+            ChatMessage(role="assistant", text="Updated port.scad with 40mm diameter."),
+        ]
+        out = ai_providers.format_messages_for_compaction(msgs, max_tool_chars=300)
+        assert "Make a 40mm port" in out
+        assert "1 image(s) attached" in out
+        assert "b64data" not in out
+        assert "img2" not in out
+        assert "SECRET_LONG_CHAIN_OF_THOUGHT" not in out
+        assert "[called run_python(" in out
+        assert "HEAD" in out and "TAIL" in out
+        assert "chars omitted" in out
+        assert "[Tool returned 1 image(s)]" in out
+        assert "Updated port.scad with 40mm diameter." in out
+
+    def test_build_compacted_messages_strict_user_assistant_pair(self):
+        msgs = ai_providers.build_compacted_messages("  Summary of speaker port.  ")
+        assert [m.role for m in msgs] == ["user", "assistant"]
+        assert "Summary of speaker port." in msgs[0].text
+        assert "Compacted conversation summary" in msgs[0].text
+        assert msgs[1].text
+        # Both wire encoders accept the compacted messages cleanly.
+        assert len(_openai_messages(msgs)) == 2
+        assert len(_anthropic_messages(msgs)) == 2

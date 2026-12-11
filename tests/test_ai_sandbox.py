@@ -367,3 +367,110 @@ def test_isolated_eval_survives_child_sigsegv(tmp_path, monkeypatch):
     assert not rt.body.is_empty()
     assert len(rt.body.to_mesh().tri_verts) == 1
     assert rt.color == (1.0, 0.0, 0.0, 1.0)
+
+
+def test_run_python_schema_has_optional_description():
+    from belfryscad.window.ai_sandbox import MINIMAL_TOOLS
+    tool = next(t for t in MINIMAL_TOOLS if t["name"] == "run_python")
+    schema = tool["json_schema"]
+    assert schema["required"] == ["code"]
+    assert "description" in schema["properties"]
+    assert schema["properties"]["description"]["type"] == "string"
+
+
+def test_cad_defaults_to_active_tab_not_first(tmp_path):
+    from belfryscad.window.ai_sandbox import PythonScratchpad
+    from belfryscad.window.ai_tools import AIToolContext, TabSnapshot
+
+    proposals = []
+    ctx = AIToolContext(
+        library_dir=tmp_path,
+        open_tabs=[
+            TabSnapshot(id=1, name="port.scad", path=str(tmp_path / "port.scad"),
+                        modified=False, text="cylinder(h=10, r=5);\n", active=False),
+            TabSnapshot(id=2, name="tub.scad", path=str(tmp_path / "tub.scad"),
+                        modified=False, text="cube(20);\n", active=True),
+        ],
+        on_proposal=proposals.append,
+    )
+    sp = PythonScratchpad()
+    res = sp.run(
+        "tabs = cad.tabs()\n"
+        "src = cad.read()\n"
+        "cad.replace('cube(20);', 'cube(30);', 'resize tub')\n"
+        "print(tabs)\n"
+        "print(src)\n",
+        ctx,
+    )
+    assert "cube(20);" in res.text
+    assert "'active': True" in res.text
+    assert len(proposals) == 1
+    assert proposals[0].tab_id == 2
+    assert proposals[0].filename == "tub.scad"
+
+
+def test_isolated_eval_deserializes_plain_dict_bodies_from_subprocess(tmp_path, monkeypatch):
+    """Child invoked via `python -m` writes plain dicts so unpickling in the
+    parent never fails with `Can't get attribute ... on __main__`."""
+    import os
+    from belfryscad.window.ai_eval_worker import run_isolated_eval
+
+    fake_worker = tmp_path / "fake_ok_worker.py"
+    fake_worker.write_text(
+        "import pickle, sys\n"
+        "payload = {\n"
+        "    'ok': True, 'error': '', 'console': 'hi',\n"
+        "    'bodies': [{\n"
+        "        'vert_properties': [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],\n"
+        "        'tri_verts': [[0, 1, 2]],\n"
+        "        'run_original_id': [1],\n"
+        "        'run_index': [0, 3],\n"
+        "        'color': (0.5, 0.5, 0.5, 1.0),\n"
+        "        'flat_preview': False,\n"
+        "        'role': '',\n"
+        "        'tri_colors': None,\n"
+        "    }],\n"
+        "}\n"
+        "with open(sys.argv[2], 'wb') as f:\n"
+        "    pickle.dump(payload, f)\n",
+        encoding="utf-8",
+    )
+    entry = tmp_path / "entry.scad"
+    entry.write_text("cube(1);\n", encoding="utf-8")
+
+    monkeypatch.setenv("PYTHONPATH", f"{tmp_path}:{os.environ.get('PYTHONPATH', '')}")
+    res = run_isolated_eval(str(entry), worker_module="fake_ok_worker")
+    assert res["ok"] is True
+    assert res["console"] == "hi"
+    assert len(res["bodies"]) == 1
+    cb = res["bodies"][0]
+    assert not cb.body.is_empty()
+    assert len(cb.body.to_mesh().tri_verts) == 1
+    assert cb.color == (0.5, 0.5, 0.5, 1.0)
+
+
+def test_preview_scad_forwards_check_flag(tmp_path):
+    from belfryscad.window.ai_sandbox import PythonScratchpad
+    from belfryscad.window.ai_tools import AIToolContext, TabSnapshot
+
+    seen = {}
+
+    def fake_preview(src, views, ov, extra_files, near_path, cancel):
+        seen["views"] = views
+        seen["ov"] = ov
+        return {
+            "ok": True, "error": "", "console": "",
+            "geometry": "1 part", "check": "1 part(s) checked, 0 unsound.",
+            "images": [],
+        }
+
+    ctx = AIToolContext(
+        library_dir=tmp_path,
+        open_tabs=[TabSnapshot(id=1, name="a.scad", path=None, modified=False, text="", active=True)],
+        preview_scad=fake_preview,
+    )
+    sp = PythonScratchpad()
+    res = sp.run("print(cad.preview_scad('cube(1);', views=[], check=True))", ctx)
+    assert seen["views"] == []
+    assert seen["ov"]["check"] is True
+    assert "0 unsound" in res.text

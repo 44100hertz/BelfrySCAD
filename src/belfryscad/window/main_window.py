@@ -5391,6 +5391,7 @@ class MainWindow(QMainWindow):
         the worker."""
         from belfryscad.window.ai_tools import TabSnapshot
         tabs = []
+        current = self._tabs.currentWidget()
         for i in range(self._tabs.count()):
             tab = self._tabs.widget(i)
             if tab is None:
@@ -5403,6 +5404,8 @@ class MainWindow(QMainWindow):
                 path=tab.file_path,
                 modified=tab.is_modified,
                 text=tab.editor.toPlainText(),
+                active=(tab is current),
+                overrides=dict(getattr(tab, "customizer_overrides", None) or {}),
             ))
         return tabs
 
@@ -5846,16 +5849,17 @@ class MainWindow(QMainWindow):
         return self._live_state_threadsafe(want_check=True, timeout=120).get(
             "check", "")
 
-    def _geometry_check(self) -> str:
-        """Mesh soundness of the last render, per part and for the merged
-        mesh an export would write.
+    def _geometry_check(self, bodies=None) -> str:
+        """Mesh soundness of the last render (or `bodies` when provided), per
+        part and for the merged mesh an export would write.
 
         Both, because they answer different questions and can disagree: a
         Menger sponge is thousands of individually perfect cubes whose
         concatenation is riddled with duplicate faces, and checking only the
         parts passed it.
         """
-        bodies = getattr(self, "_bodies", None)
+        if bodies is None:
+            bodies = getattr(self, "_bodies", None)
         if not bodies:
             return ""
         # A 2D result is drawn as a thin slab, which is a perfectly sound
@@ -6068,6 +6072,7 @@ class MainWindow(QMainWindow):
             "error": res.get("error", ""),
             "console": console_text,
             "geometry": res.get("geometry", ""),
+            "check": res.get("check", ""),
             "images": res.get("images", []),
         }
 
@@ -6096,24 +6101,29 @@ class MainWindow(QMainWindow):
         )
         bodies = req["bodies"]
         ov = req.get("overrides") or {}
+        want_check = bool(ov.get("check"))
         want_views = req.get("views")
         if want_views is None:
             want_views = ["iso"]
         if not want_views:
-            # Geometry-only CSG probe: skip GPU upload, framebuffer grabs, and restore.
+            # Geometry/check-only CSG probe: skip GPU upload, framebuffer grabs, and restore.
             try:
                 geom = self._geometry_summary(bodies)
-                req["result"] = {"error": "", "geometry": geom, "images": []}
+                chk = self._geometry_check(bodies) if want_check else ""
+                req["result"] = {"error": "", "geometry": geom, "check": chk, "images": []}
             except Exception as e:      # noqa: BLE001
-                req["result"] = {"error": str(e), "geometry": "", "images": []}
+                req["result"] = {"error": str(e), "geometry": "", "check": "", "images": []}
             finally:
                 req["done"].set()
             return
         images: list[tuple[str, str]] = []
         geom = ""
+        chk = ""
         err = ""
         try:
             geom = self._geometry_summary(bodies)
+            if want_check:
+                chk = self._geometry_check(bodies)
             self._viewport.load_geometry(bodies)
             mins, maxs = [], []
             for b in bodies:
@@ -6176,7 +6186,7 @@ class MainWindow(QMainWindow):
                 self._viewport.update()
             except Exception:      # noqa: BLE001
                 pass
-            req["result"] = {"error": err, "geometry": geom, "images": images}
+            req["result"] = {"error": err, "geometry": geom, "check": chk, "images": images}
             req["done"].set()
 
     @Slot()
@@ -6359,13 +6369,20 @@ class MainWindow(QMainWindow):
                              f"parameter of this script; nothing was applied.")
                     return
                 new_text = live
+                cleared_override = False
                 for pname, pvalue in proposal.param_changes.items():
                     new_text = write_back_value(new_text, pname, pvalue)
-                if new_text == live:
+                    if pname in tab.customizer_overrides:
+                        del tab.customizer_overrides[pname]
+                        cleared_override = True
+                if cleared_override and tab is self._current_tab():
+                    self._customizer_pane.set_overrides(tab.customizer_overrides)
+                if new_text == live and not cleared_override:
                     self.log("AI: those parameters already have those "
                              "values; nothing was applied.")
                     return
-                tab.editor.replace_text(0, len(live), new_text)
+                if new_text != live:
+                    tab.editor.replace_text(0, len(live), new_text)
             elif proposal.anchor is not None:
                 # Re-found in the live buffer rather than trusting the
                 # whole-file content built from the turn-start snapshot: the

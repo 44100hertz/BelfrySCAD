@@ -20,6 +20,7 @@ import difflib
 import json
 import math
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -110,6 +111,8 @@ class TabSnapshot:
     path: str | None
     modified: bool
     text: str
+    active: bool = False
+    overrides: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -148,6 +151,9 @@ class TurnSnapshot:
     message_count: int = 0
     entry_count: int = 0
     summaries: list[str] = field(default_factory=list)
+    # Shallow snapshot of ChatMessage list at this point so rewinding before a
+    # compaction still restores the pre-compaction conversation cleanly.
+    messages_snapshot: list | None = None
 
 
 class HistoryTracker:
@@ -164,11 +170,15 @@ class HistoryTracker:
         self._pending_turn_label: str = ""
         self._pending_msg_count: int = 0
         self._pending_entry_count: int = 0
+        self._pending_messages_snapshot: list | None = None
+        self._active_action_labels: list[str] = []
 
     def reset(self) -> None:
         self._turns.clear()
         self._active_ai_turn = None
         self._pending_turn_label = ""
+        self._pending_messages_snapshot = None
+        self._active_action_labels.clear()
 
     def has_changes(self) -> bool:
         return len(self._turns) > 1
@@ -186,7 +196,8 @@ class HistoryTracker:
             return None
         return self._turns[-1].files.get(tab_id)
 
-    def begin_ai_turn(self, prompt_text: str, message_count: int, entry_count: int) -> None:
+    def begin_ai_turn(self, prompt_text: str, message_count: int, entry_count: int,
+                      messages_snapshot: list | None = None) -> None:
         """Prepare metadata for an incoming AI turn. A TurnSnapshot is only
         appended if the turn actually edits or creates at least one file."""
         snippet = " ".join((prompt_text or "").split())
@@ -195,14 +206,22 @@ class HistoryTracker:
         self._pending_turn_label = snippet or "AI edit"
         self._pending_msg_count = message_count
         self._pending_entry_count = entry_count
+        self._pending_messages_snapshot = (
+            list(messages_snapshot) if messages_snapshot is not None else None
+        )
         self._active_ai_turn = None
+        self._active_action_labels.clear()
 
-    def finalize_ai_turn(self, message_count: int, entry_count: int) -> None:
+    def finalize_ai_turn(self, message_count: int, entry_count: int,
+                         messages_snapshot: list | None = None) -> None:
         """Record the post-turn conversation lengths on the active AI turn."""
         if self._active_ai_turn is not None:
             self._active_ai_turn.message_count = message_count
             self._active_ai_turn.entry_count = entry_count
+            if messages_snapshot is not None:
+                self._active_ai_turn.messages_snapshot = list(messages_snapshot)
             self._active_ai_turn = None
+            self._active_action_labels.clear()
 
     def _ensure_baseline(self, tab_id: int, filename: str,
                          baseline_text: str | None, opened_by_ai: bool) -> None:
@@ -214,6 +233,10 @@ class HistoryTracker:
                 files={tab_id: (filename, baseline_text, opened_by_ai)},
                 message_count=self._pending_msg_count,
                 entry_count=self._pending_entry_count,
+                messages_snapshot=(
+                    list(self._pending_messages_snapshot)
+                    if self._pending_messages_snapshot is not None else None
+                ),
             ))
             return
         # Backfill any earlier snapshots that didn't track this tab yet.
@@ -230,6 +253,7 @@ class HistoryTracker:
         summary: str = "",
         *,
         opened_by_ai: bool = False,
+        action_label: str = "",
     ) -> TurnSnapshot:
         """Record an AI edit (text_before is str) or new draft tab
         (text_before is None) in the current AI turn."""
@@ -247,6 +271,14 @@ class HistoryTracker:
                 entry_count=self._pending_entry_count,
             )
             self._turns.append(self._active_ai_turn)
+            self._active_action_labels.clear()
+        clean_action = " ".join((action_label or "").split())
+        if clean_action and clean_action not in self._active_action_labels:
+            self._active_action_labels.append(clean_action)
+            joined = "; ".join(self._active_action_labels)
+            if len(joined) > 60:
+                joined = joined[:57] + "…"
+            self._active_ai_turn.label = f"Turn {self._active_ai_turn.index}: {joined}"
         # Preserve original opened_by_ai flag if tab was already tracked.
         prev_opened = self._turns[0].files.get(tab_id, (filename, text_before, opened_by_ai))[2]
         self._active_ai_turn.files[tab_id] = (filename, text_after, prev_opened or opened_by_ai)
@@ -261,6 +293,7 @@ class HistoryTracker:
         message_count: int = 0,
         entry_count: int = 0,
         custom_label: str | None = None,
+        messages_snapshot: list | None = None,
     ) -> TurnSnapshot | None:
         """Record user hand-edits or disk reloads for tracked tabs.
 
@@ -300,6 +333,9 @@ class HistoryTracker:
             files=new_files,
             message_count=message_count,
             entry_count=entry_count,
+            messages_snapshot=(
+                list(messages_snapshot) if messages_snapshot is not None else None
+            ),
         )
         self._turns.append(snap)
         return snap
@@ -362,6 +398,100 @@ class HistoryTracker:
 
     def __bool__(self) -> bool:
         return self.has_changes()
+
+
+class SteerChannel:
+    """Thread-safe one-slot queue/steer handoff between the GUI thread and
+    _AIWorker.
+
+    A queued message waits until the active turn (or compaction) finishes.
+    Promoting it to `steer` lets _AIWorker consume it right after the next
+    tool round finishes, injecting it directly into the live conversation.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._shown: str = ""
+        self._sent: str = ""
+        self._images: list[tuple[str, str]] = []
+        self._raw_text: str = ""
+        self._steer: bool = False
+
+    def has_pending(self) -> bool:
+        with self._lock:
+            return bool(self._sent or self._images)
+
+    def is_steering(self) -> bool:
+        with self._lock:
+            return bool((self._sent or self._images) and self._steer)
+
+    def preview_text(self) -> str:
+        with self._lock:
+            snippet = " ".join((self._shown or "").split())
+            if len(snippet) > 64:
+                snippet = snippet[:61] + "…"
+            return snippet
+
+    def enqueue(self, shown: str, sent: str,
+                images: list[tuple[str, str]] | None = None,
+                raw_text: str = "") -> None:
+        with self._lock:
+            self._shown = shown
+            self._sent = sent
+            self._images = list(images or [])
+            self._raw_text = raw_text
+            self._steer = False
+
+    def promote_to_steer(self, extra_shown: str = "", extra_sent: str = "",
+                         extra_images: list[tuple[str, str]] | None = None,
+                         extra_raw: str = "") -> bool:
+        """Promote the currently queued message to steer after the next tool
+        call. Optionally merges any newly typed text/attachments."""
+        with self._lock:
+            if not (self._sent or self._images):
+                return False
+            if extra_shown:
+                self._shown = f"{self._shown}\n{extra_shown}" if self._shown else extra_shown
+            if extra_sent:
+                self._sent = f"{self._sent}\n\n{extra_sent}" if self._sent else extra_sent
+            if extra_images:
+                self._images.extend(extra_images)
+            if extra_raw:
+                self._raw_text = f"{self._raw_text}\n{extra_raw}" if self._raw_text else extra_raw
+            self._steer = True
+            return True
+
+    def pop_steer(self) -> tuple[str, str, list[tuple[str, str]]] | None:
+        """Called by _AIWorker right after a tool round completes."""
+        with self._lock:
+            if not self._steer or not (self._sent or self._images):
+                return None
+            out = (self._shown, self._sent, list(self._images))
+            self._clear_locked()
+            return out
+
+    def pop_queued(self) -> tuple[str, str, list[tuple[str, str]], str] | None:
+        """Called on the GUI thread when a turn or compaction finishes cleanly."""
+        with self._lock:
+            if not (self._sent or self._images):
+                return None
+            out = (self._shown, self._sent, list(self._images), self._raw_text)
+            self._clear_locked()
+            return out
+
+    def clear(self) -> str:
+        """Clear any pending queued/steered message and return its raw text."""
+        with self._lock:
+            raw = self._raw_text
+            self._clear_locked()
+            return raw
+
+    def _clear_locked(self) -> None:
+        self._shown = ""
+        self._sent = ""
+        self._images = []
+        self._raw_text = ""
+        self._steer = False
 
 
 TRIGGER_DELAY = "delay"
@@ -834,7 +964,10 @@ def list_open_scripts(ctx: AIToolContext) -> str:
     if not tabs:
         return "No scripts are currently open."
     return json.dumps([
-        {"id": t.id, "name": t.name, "path": t.path, "modified": t.modified}
+        {
+            "id": t.id, "name": t.name, "path": t.path,
+            "modified": t.modified, "active": t.active,
+        }
         for t in tabs
     ], indent=2)
 
@@ -960,6 +1093,14 @@ def open_tabs(ctx: AIToolContext) -> list[TabSnapshot]:
         if tabs:
             return tabs
     return ctx.open_tabs
+
+
+def active_tab(ctx: AIToolContext) -> TabSnapshot | None:
+    """The currently active open tab, falling back to the first open tab."""
+    tabs = open_tabs(ctx)
+    if not tabs:
+        return None
+    return next((t for t in tabs if t.active), tabs[0])
 
 
 def _find_tab(ctx: AIToolContext, id: int) -> TabSnapshot | None:
