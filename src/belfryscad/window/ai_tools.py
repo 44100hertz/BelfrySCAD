@@ -579,6 +579,8 @@ class AIToolContext:
     # merged mesh a union -- so it is its own call rather than part of the
     # per-turn snapshot.
     check_geometry: Callable[[], str] | None = None
+    # Returns the rendered mesh parts as [{verts: (N,3) float32, tris: (T,3) uint32, role, flat}].
+    get_mesh: Callable[[], list[dict]] | None = None
     # Closes an unsaved scratch tab created by the AI (refuses user/saved tabs).
     close_tab: Callable[[int], str] | None = None
     # The open scripts as they are now. open_tabs() prefers this over the
@@ -1662,6 +1664,26 @@ def describe_geometry(ctx: AIToolContext) -> str:
                 'schedule_followup(when="render") to be prompted with the '
                 "result.")
     return state["geometry"]
+
+
+def get_mesh(ctx: AIToolContext) -> "list[dict] | str":
+    """Return rendered mesh arrays `[{verts, tris, role, flat}, ...]` for the
+    active render. Refuses stale geometry when the last render failed."""
+    live = _live(ctx)
+    err = live.get("render_error")
+    if err is None:
+        err = ctx.render_error
+    if err:
+        return (
+            "Error: the last render failed, so there is no valid mesh to "
+            f"inspect. Fix the error and render again.\n\n{err}"
+        )
+    if ctx.get_mesh is None:
+        return "Error: mesh access is not available in this session."
+    try:
+        return ctx.get_mesh()
+    except Exception as e:      # noqa: BLE001
+        return f"Error reading rendered mesh: {e}"
 
 
 def check_geometry(ctx: AIToolContext) -> str:

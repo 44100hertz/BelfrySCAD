@@ -32,7 +32,7 @@ from belfryscad.window.ai_tools import (
     active_tab, ask_user, bosl2_docs, check_geometry, close_ai_tab,
     debug_resume, debug_start,
     debug_state, debug_stop, describe_geometry, evaluate_expression,
-    list_library_files, list_parameters, list_project_files, open_tabs,
+    get_mesh, list_library_files, list_parameters, list_project_files, open_tabs,
     propose_new_script, propose_parameter_change, propose_script_edit,
     propose_script_replace, read_console, read_library_file, read_open_script,
     read_profile, read_project_file, render as render_tool, schedule_followup,
@@ -217,6 +217,10 @@ class _CadHandle:
     def check(self) -> str:
         return check_geometry(self._ctx)
 
+    def mesh(self) -> list[dict] | str:
+        """Rendered mesh parts as `[{verts, tris, role, flat}, ...]`."""
+        return get_mesh(self._ctx)
+
     def eval(self, expression: str, id: int | None = None) -> str:
         return evaluate_expression(self._ctx, self._tab_id(id), expression)
 
@@ -245,6 +249,7 @@ class _CadHandle:
         axes: bool = True,
         edges: bool = True,
         check: bool = False,
+        mesh: bool = False,
         extra_files: dict[str, str] | None = None,
         id: int | None = None,
     ) -> dict:
@@ -253,8 +258,7 @@ class _CadHandle:
         and capture viewport views WITHOUT modifying any open tab or Undo
         history. `views` accepts named views ('front','back','left','right',
         'top','bottom','iso') and/or (azimuth, elevation) pairs; pass `views=[]`
-        for a fast geometry/manifold probe without capturing images, and
-        `check=True` to include the full `check_mesh` / export-validity report."""
+        for a fast geometry/manifold/mesh probe without capturing images."""
         fn = getattr(self._ctx, "preview_scad", None)
         if fn is None:
             return {"ok": False, "error": "preview_scad is not available in this session.",
@@ -267,7 +271,10 @@ class _CadHandle:
         else:
             cur = active_tab(self._ctx)
             near_path = cur.path if cur else None
-        ov = {"projection": projection, "axes": axes, "edges": edges, "check": bool(check)}
+        ov = {
+            "projection": projection, "axes": axes, "edges": edges,
+            "check": bool(check), "mesh": bool(mesh),
+        }
         view_list = ["iso"] if views is None else list(views)
         res = fn(scad_source, view_list, ov, extra_files, near_path, self._cancel)
         attached = []
@@ -284,6 +291,8 @@ class _CadHandle:
         }
         if check or res.get("check"):
             out["check"] = res.get("check", "")
+        if mesh or res.get("mesh"):
+            out["mesh"] = res.get("mesh", [])
         return out
 
     # -- debugger, tests & follow-ups ---------------------------------------
@@ -436,7 +445,7 @@ Azimuth convention: 0°=+X right, 90°=+Y back, 180°=-X left, 270°=-Y front.
 You have a persistent Python scratchpad (`run_python`) with `math`, `numpy` (`np`), `json`, `re`, and a `cad` API:
 - Read/search: `cad.tabs()`, `cad.read(id=None, start_line=None, end_line=None)`, `cad.project_files()`, `cad.read_project(path, ...)`, `cad.lib_files()`, `cad.search_lib(pattern, path="")`, `cad.read_lib(path, ...)`, `cad.bosl2(name="", topic="", tutorial="")`, `cad.wiki(page="")`, `cad.params(id=None)`
 - Edit (all edits are proposals): `cad.replace(old_text, new_text, summary, id=None)`, `cad.edit(new_content, summary, id=None)`, `cad.set_params(changes, summary, id=None)`, `cad.new_script(filename, content, summary)`, `cad.close_tab(id)` (closes only unsaved tabs you created)
-- Render & inspect: `cad.render(id=None, profile=False, wait=15.0)` (returns `{{ok, error, console, geometry}}`), `cad.console()`, `cad.geometry()`, `cad.check()` (per-part + merged STL-export manifold/watertight check), `cad.eval(expr, id=None)`, `cad.profile()`, `cad.view(view="iso", azimuth=None, elevation=None, projection="orthographic", axes=True, edges=None)`, `cad.preview_scad(scad_source, views=["iso"], projection="orthographic", axes=True, edges=True, check=False, extra_files=None, id=None)` (renders scratch `.scad` + optional `extra_files` without editing open tabs; pass `views=[], check=True` to batch-probe fixes in Python)
+- Render & inspect: `cad.render(id=None, profile=False, wait=15.0)` (returns `{{ok, error, console, geometry}}`), `cad.console()`, `cad.geometry()`, `cad.check()` (per-part + merged STL-export manifold/watertight check), `cad.mesh()` (returns `[{{verts, tris, role, flat}}, ...]`), `cad.eval(expr, id=None)`, `cad.profile()`, `cad.view(view="iso", azimuth=None, elevation=None, projection="orthographic", axes=True, edges=None)`, `cad.preview_scad(scad_source, views=["iso"], projection="orthographic", axes=True, edges=True, check=False, mesh=False, extra_files=None, id=None)` (scratch render without editing open tabs; `views=[], check=True/mesh=True` for fast batch probes)
 - Debug/tests/follow-up: `cad.debug(cmd, id=None, breakpoints=None)`, `cad.tests(action="list"|"read"|"run"|"gaps"|"add"|"edit"|"delete", ...)`, `cad.followup(prompt, when="render", delay_seconds=0)`
 
 {ext_block}
