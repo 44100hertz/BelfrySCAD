@@ -1600,8 +1600,8 @@ class AIChatPane(QWidget):
                 self._stop_btn.setText("Rewind")
                 self._stop_btn.setEnabled(True)
                 self._stop_btn.setToolTip(
-                    "Delete the last canceled prompt, put it back in the input box, "
-                    "and revert any edits it made.")
+                    "Delete the last prompt and reply, put the prompt back in "
+                    "the input box, and revert any edits from that turn.")
             else:
                 self._stop_btn.setText("Stop")
                 self._stop_btn.setEnabled(False)
@@ -1858,7 +1858,8 @@ class AIChatPane(QWidget):
         self._refresh_context_ui()
         if not on:
             self._set_status(None)
-            if not self._last_turn_canceled:
+            if self._active_turn_rewind is not None:
+                self._quick_rewind = self._active_turn_rewind
                 self._active_turn_rewind = None
             # Flush an answer that arrived mid-turn (ask_user), or a queued
             # user message if this turn/compaction finished cleanly.
