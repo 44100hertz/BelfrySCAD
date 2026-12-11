@@ -138,6 +138,20 @@ def list_models(base_url: str, api_key: str = "") -> list[str]:
     return sorted(ids)
 
 
+# In-memory cache of fetched (label, model_id) entries per preset id so the
+# AI chat pane's model selector and Preferences → AI stay in sync without
+# redundant /models fetches.
+_CACHED_MODELS: dict[str, list[tuple[str, str]]] = {}
+
+
+def get_cached_models(preset_id: str) -> list[tuple[str, str]]:
+    return list(_CACHED_MODELS.get(preset_id, ()))
+
+
+def set_cached_models(preset_id: str, items: list[tuple[str, str]]) -> None:
+    _CACHED_MODELS[preset_id] = list(items)
+
+
 @dataclass
 class ToolCall:
     id: str
