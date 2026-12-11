@@ -369,11 +369,11 @@ def test_isolated_eval_survives_child_sigsegv(tmp_path, monkeypatch):
     assert rt.color == (1.0, 0.0, 0.0, 1.0)
 
 
-def test_run_python_schema_has_optional_description():
+def test_run_python_schema_requires_description():
     from belfryscad.window.ai_sandbox import MINIMAL_TOOLS
     tool = next(t for t in MINIMAL_TOOLS if t["name"] == "run_python")
     schema = tool["json_schema"]
-    assert schema["required"] == ["code"]
+    assert schema["required"] == ["code", "description"]
     assert "description" in schema["properties"]
     assert schema["properties"]["description"]["type"] == "string"
 

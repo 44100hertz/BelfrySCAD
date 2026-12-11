@@ -488,13 +488,12 @@ MINIMAL_TOOLS: list[dict] = [
                 "description": {
                     "type": "string",
                     "description": (
-                        "Optional 1-3 word label shown in the UI and edit history "
-                        "(e.g. 'read files', 'preview', 'update tub.scad', 'calculate'). "
-                        "Encouraged when modifying files; omit for quick reads/checks."
+                        "Required 1-3 word label shown in the UI and edit history "
+                        "(e.g. 'read files', 'preview', 'update tub.scad', 'calculate')."
                     ),
                 },
             },
-            "required": ["code"],
+            "required": ["code", "description"],
         },
         "handler": None,  # executed by _AIWorker via PythonScratchpad
     },
