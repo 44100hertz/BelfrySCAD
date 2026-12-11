@@ -10,15 +10,16 @@ each turn (see ai_tools' module docstring).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import threading
 import time
 from html import escape
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QObject, QThread, QTimer, QUrl, Qt, Signal, Slot
 from belfryscad.settings import app_settings
-from PySide6.QtGui import QColor, QFont, QKeyEvent, QTextCursor
+from PySide6.QtGui import QColor, QDesktopServices, QFont, QKeyEvent, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
     QPlainTextEdit, QPushButton, QSizePolicy, QTabWidget, QTextBrowser,
@@ -28,9 +29,11 @@ from PySide6.QtWidgets import (
 from belfryscad.window.ai_providers import (
     COMPACT_SYSTEM_PROMPT, PRESETS, PROVIDERS, ChatMessage, ToolCall,
     base_url_key, build_compacted_messages, estimate_context_tokens,
-    format_messages_for_compaction, format_token_count, model_key, preset_for,
-    trim_messages_for_context,
+    format_messages_for_compaction, format_token_count, get_cached_models,
+    list_model_capabilities, list_models, model_key, preset_for,
+    set_cached_models, trim_messages_for_context,
 )
+from belfryscad.window.ai_setup import list_anthropic_models
 from belfryscad.window.ai_cli import ClaudeCliSession, find_claude_cli
 from belfryscad.window.ai_copilot_cli import CopilotCliSession, find_copilot_cli
 from belfryscad.window.ai_log import AISessionLogger
@@ -57,6 +60,37 @@ def escape_md(text: str) -> str:
     for ch in text:
         out.append("\\" + ch if ch in "\\`*_{}[]()#+-.!" else ch)
     return "".join(out)
+
+
+@dataclass
+class _ThinkingTrace:
+    """One reasoning round shown inline in the transcript as a collapsible row."""
+    text: str = ""
+    started_at: float = 0.0
+    duration_s: int | None = None
+    expanded: bool = False
+
+
+def format_thinking_markdown(trace_id: str, trace: _ThinkingTrace) -> str:
+    """Render a thinking trace as a clickable Markdown link (with arrow) and,
+    when expanded, an escaped blockquote of the reasoning text."""
+    arrow = "▾" if trace.expanded else "▸"
+    if trace.duration_s is None:
+        label = "Thinking…"
+    else:
+        unit = "second" if trace.duration_s == 1 else "seconds"
+        label = f"Thought for {trace.duration_s} {unit}"
+    header = f"[{arrow} {label}](thinking://{trace_id})"
+    if not trace.expanded:
+        return header
+    body = trace.text.strip()
+    if not body:
+        return f"{header}\n\n> *(thinking…)*"
+    quoted = "\n".join(
+        f"> {escape_md(line)}" if line.strip() else ">"
+        for line in body.splitlines()
+    )
+    return f"{header}\n\n{quoted}"
 
 # What to show in the activity line while each tool runs -- the raw tool
 # name is an implementation detail the user shouldn't have to read.
@@ -1094,6 +1128,8 @@ class AIChatPane(QWidget):
     # Emitted when an AI turn starts (True) or finishes (False), so the main
     # viewport can show a clear working indicator even when this dock is hidden.
     busy_changed = Signal(bool)
+    # Internal signal: background model list fetch finished (gen, preset_id, items).
+    _models_loaded = Signal(int, str, list)
 
     # Set by MainWindow: (tab_id: int) -> (filename, live_text) or None.
     tab_state_provider = None
@@ -1104,6 +1140,11 @@ class AIChatPane(QWidget):
         super().__init__(parent)
         self._messages: list[ChatMessage] = []
         self._entries: list[tuple[str, str]] = []
+        self._thinking_traces: dict[str, _ThinkingTrace] = {}
+        self._next_thinking_id = 0
+        self._active_thinking_id: str | None = None
+        self._round_thinking_started_at = 0.0
+        self._thinking_dirty = False
         self._pending: list[Proposal] = []
         self._history = HistoryTracker()
         self._reloaded_tabs: set[int] = set()
@@ -1155,16 +1196,24 @@ class AIChatPane(QWidget):
 
         top = QHBoxLayout()
         top.setSpacing(6)
-        self._provider = QComboBox()
-        for _p in PRESETS:
-            self._provider.addItem(_p.label, _p.id)
-        s = app_settings()
-        idx = self._provider.findData(s.value("ai/activeProvider", "openai"))
-        self._provider.setCurrentIndex(idx if idx >= 0 else 0)
-        self._provider.currentIndexChanged.connect(self._on_provider_changed)
-        top.addWidget(self._provider)
+        self._loading_models = False
+        self._model_fetch_gen = 0
+        self._loaded_preset_id = ""
+        self._loaded_base_url = ""
+        self._model_combo = QComboBox()
+        self._model_combo.setEditable(True)
+        self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._model_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._model_combo.setMinimumContentsLength(16)
+        self._model_combo.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._model_combo.activated.connect(self._on_model_changed)
+        self._model_combo.lineEdit().editingFinished.connect(self._on_model_changed)
+        self._models_loaded.connect(
+            self._on_models_loaded, Qt.ConnectionType.QueuedConnection)
+        top.addWidget(self._model_combo, 1)
 
-        top.addStretch()
         # Persistent context usage readout so the user can see when a model is
         # approaching its effective context even after a turn finishes.
         self._context_label = QLabel()
@@ -1185,8 +1234,16 @@ class AIChatPane(QWidget):
 
         self._transcript = QTextBrowser()
         self._transcript.setReadOnly(True)
-        self._transcript.setOpenExternalLinks(True)
+        self._transcript.setOpenLinks(False)
+        self._transcript.setOpenExternalLinks(False)
+        self._transcript.anchorClicked.connect(self._on_transcript_anchor)
         layout.addWidget(self._transcript, 1)
+
+        # Throttled redraw for an expanded live thinking block (~4 Hz) so
+        # streaming reasoning tokens never cause 200/s transcript repaints.
+        self._thinking_flush_timer = QTimer(self)
+        self._thinking_flush_timer.setInterval(250)
+        self._thinking_flush_timer.timeout.connect(self._flush_thinking_view)
 
         # Live activity line. Clearly legible (not disabled grey) so the user
         # can tell at a glance that a turn is still running, how long it has
@@ -1313,6 +1370,12 @@ class AIChatPane(QWidget):
         layout.addLayout(bottom)
         self._refresh_context_ui()
         self._refresh_action_buttons()
+        # Populate immediately from settings/cache, then fetch models for the
+        # active protocol in the background once the panel is on screen.
+        preset = self._active_preset()
+        keep = (app_settings().value(model_key(preset.id), "") or "").strip()
+        self._populate_model_combo(preset, get_cached_models(preset.id), keep)
+        QTimer.singleShot(0, self._fetch_models_async)
 
     # -- transcript helpers -------------------------------------------------
 
@@ -1347,6 +1410,10 @@ class AIChatPane(QWidget):
                     parts.append(f"**{who}:** {text}")
             elif kind == "assistant":
                 parts.append(text)
+            elif kind == "thinking":
+                trace = self._thinking_traces.get(text)
+                if trace is not None:
+                    parts.append(format_thinking_markdown(text, trace))
             else:
                 parts.append(f"*{escape_md(text)}*")
         if self._reply_text:
@@ -1636,7 +1703,7 @@ class AIChatPane(QWidget):
             return
         self._echo("user", user_text)
         self._turn_started_at = time.monotonic()
-        preset = preset_for(self._provider.currentData())
+        preset = self._active_preset()
         provider = preset.protocol
         s = app_settings()
         base_url = s.value(base_url_key(preset.id), preset.base_url)
@@ -1818,6 +1885,7 @@ class AIChatPane(QWidget):
         self._cancel.set()
         if self._proposal_gate is not None:
             self._proposal_gate.wake()
+        self._finish_active_thinking(render=False)
         self._say("(canceled)")
         self._refresh_action_buttons()
 
@@ -1904,11 +1972,59 @@ class AIChatPane(QWidget):
 
     # -- worker signal handlers --------------------------------------------
 
+    @Slot(QUrl)
+    def _on_transcript_anchor(self, url: QUrl):
+        if url.scheme() == "thinking":
+            tid = url.host() or url.path().lstrip("/")
+            trace = self._thinking_traces.get(tid)
+            if trace is not None:
+                trace.expanded = not trace.expanded
+                self._render_transcript()
+            return
+        QDesktopServices.openUrl(url)
+
+    def _flush_thinking_view(self):
+        if not self._thinking_dirty:
+            self._thinking_flush_timer.stop()
+            return
+        self._thinking_dirty = False
+        self._render_transcript()
+
+    def _finish_active_thinking(self, *, render: bool = True):
+        if self._active_thinking_id is None:
+            return
+        tid, self._active_thinking_id = self._active_thinking_id, None
+        self._thinking_flush_timer.stop()
+        self._thinking_dirty = False
+        trace = self._thinking_traces.get(tid)
+        if trace is not None and trace.duration_s is None:
+            elapsed = max(0.0, time.monotonic() - trace.started_at)
+            trace.duration_s = max(1, int(round(elapsed)))
+            if render:
+                self._render_transcript()
+
     @Slot(str)
-    def _on_reasoning_delta(self, _text: str):
-        # _status_timer already refreshes the elapsed readout once per second;
-        # updating the QLabel on every reasoning token (~200/s) causes flicker.
-        pass
+    def _on_reasoning_delta(self, text: str):
+        if not text:
+            return
+        if self._active_thinking_id is None:
+            tid = f"t{self._next_thinking_id}"
+            self._next_thinking_id += 1
+            started = self._round_thinking_started_at or time.monotonic()
+            self._thinking_traces[tid] = _ThinkingTrace(
+                text=text, started_at=started)
+            self._active_thinking_id = tid
+            self._entries.append(("thinking", tid))
+            self._render_transcript()
+            return
+        trace = self._thinking_traces.get(self._active_thinking_id)
+        if trace is None:
+            return
+        trace.text += text
+        if trace.expanded:
+            self._thinking_dirty = True
+            if not self._thinking_flush_timer.isActive():
+                self._thinking_flush_timer.start()
 
     def _current_system_prompt(self) -> str:
         s = app_settings()
@@ -1925,7 +2041,7 @@ class AIChatPane(QWidget):
         else:
             self._context_label.setText("")
             self._context_label.hide()
-        preset = preset_for(self._provider.currentData())
+        preset = self._active_preset()
         cli_only = preset.id == "copilot" or self._cli_session is not None
         can_compact = (not self._streaming) and bool(self._messages) and (not cli_only)
         self._compact_btn.setEnabled(can_compact)
@@ -1951,6 +2067,8 @@ class AIChatPane(QWidget):
         # it's answering, and the answer itself is now the progress
         # indicator. Tracked per round, not per turn: a turn can be text,
         # then a tool call, then more text.
+        if self._active_thinking_id is not None:
+            self._finish_active_thinking()
         if self._awaiting_first_token:
             self._awaiting_first_token = False
             self._set_status(None)
@@ -1959,6 +2077,7 @@ class AIChatPane(QWidget):
 
     @Slot(str, str, str)
     def _on_tool_started(self, name: str, summary: str, description: str = ""):
+        self._finish_active_thinking(render=False)
         self._current_tool_desc = description if name == "run_python" else ""
         self._echo("tool", summary)
         self._say(f"⚙ {summary}", kind="note")
@@ -1969,6 +2088,8 @@ class AIChatPane(QWidget):
 
     @Slot()
     def _on_thinking(self):
+        self._finish_active_thinking()
+        self._round_thinking_started_at = time.monotonic()
         self._awaiting_first_token = True
         self._set_status("Thinking")
 
@@ -2268,6 +2389,7 @@ class AIChatPane(QWidget):
 
     @Slot(str)
     def _on_error(self, message: str):
+        self._finish_active_thinking(render=False)
         self._logger.log("error", message=message)
         self._echo("error", message)
         self._say(f"Error: {message}")
@@ -2281,6 +2403,7 @@ class AIChatPane(QWidget):
                 pass               # take the conversation down
 
     def _on_done(self):
+        self._finish_active_thinking(render=not bool(self._reply_text))
         self._logger.log(
             "turn_done",
             elapsed_s=round(time.monotonic() - self._turn_started_at, 2),
@@ -2380,7 +2503,7 @@ class AIChatPane(QWidget):
         model near the end of its effective context can keep iterating."""
         if self._streaming or not self._messages:
             return
-        preset = preset_for(self._provider.currentData())
+        preset = self._active_preset()
         if preset.id == "copilot" or self._cli_session is not None:
             self._say("Compaction is managed by the CLI session for this provider.")
             return
@@ -2475,10 +2598,124 @@ class AIChatPane(QWidget):
             thread.deleteLater()
         self._set_streaming(False)
 
-    def _on_provider_changed(self):
-        app_settings().setValue(
-            "ai/activeProvider", self._provider.currentData())
+    def _active_preset(self):
+        return preset_for(app_settings().value("ai/activeProvider", "openai"))
+
+    def _current_model_id(self) -> str:
+        """Selected model id, stripping any decorated label like '(vision)'."""
+        i = self._model_combo.currentIndex()
+        if i >= 0 and self._model_combo.itemText(i) == self._model_combo.currentText():
+            data = self._model_combo.itemData(i)
+            if data:
+                return str(data)
+        return self._model_combo.currentText().strip()
+
+    def _populate_model_combo(
+        self, preset, items: list[tuple[str, str]], keep: str,
+    ):
+        self._loading_models = True
+        try:
+            self._model_combo.clear()
+            ids = {mid for _label, mid in items}
+            if keep and keep not in ids:
+                self._model_combo.addItem(keep, keep)
+            for label, mid in items:
+                self._model_combo.addItem(label, mid)
+            idx = self._model_combo.findData(keep) if keep else -1
+            if idx >= 0:
+                self._model_combo.setCurrentIndex(idx)
+            else:
+                self._model_combo.setEditText(keep)
+            self._model_combo.lineEdit().setPlaceholderText(
+                preset.model_hint or f"{preset.label} model")
+            self._model_combo.setToolTip(
+                f"Model for {preset.label} (switch service or refresh in Preferences → AI)")
+        finally:
+            self._loading_models = False
+
+    def _on_model_changed(self):
+        if self._loading_models:
+            return
+        preset = self._active_preset()
+        model = self._current_model_id()
+        app_settings().setValue(model_key(preset.id), model)
+
+    def _fetch_models_async(self):
+        """Fetch models for the active protocol off the GUI thread."""
+        preset = self._active_preset()
+        s = app_settings()
+        base = (s.value(base_url_key(preset.id), preset.base_url) or "").strip()
+        keep = (s.value(model_key(preset.id), "") or "").strip()
+        self._loaded_preset_id = preset.id
+        self._loaded_base_url = base
+        cached = get_cached_models(preset.id)
+        self._populate_model_combo(preset, cached, keep)
+
+        if preset.id == "copilot" or not base:
+            return
+        key = get_api_key(preset.id) or ""
+        if preset.protocol == "anthropic":
+            key = os.environ.get("ANTHROPIC_API_KEY", "").strip() or key
+            if not key:
+                return
+        elif preset.needs_key and not key:
+            return
+
+        self._model_fetch_gen += 1
+        gen = self._model_fetch_gen
+        preset_id = preset.id
+        protocol = preset.protocol
+
+        def _worker():
+            try:
+                models = (list_anthropic_models(base, key)
+                          if protocol == "anthropic"
+                          else list_models(base, key))
+                if not models:
+                    return
+                caps = list_model_capabilities(base)
+                if caps:
+                    models = [m for m in models if "tools" in caps.get(m, set())]
+                if not models:
+                    return
+                items = [
+                    (m + ("  (vision)" if "vision" in caps.get(m, set()) else ""), m)
+                    for m in models
+                ]
+            except Exception:      # noqa: BLE001 -- silent; Preferences → AI shows errors
+                return
+            self._models_loaded.emit(gen, preset_id, items)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    @Slot(int, str, list)
+    def _on_models_loaded(self, gen: int, preset_id: str, items: list):
+        if gen != self._model_fetch_gen:
+            return
+        preset = self._active_preset()
+        if preset.id != preset_id:
+            return
+        set_cached_models(preset_id, items)
+        keep = self._current_model_id() or (
+            app_settings().value(model_key(preset_id), "") or "").strip()
+        self._populate_model_combo(preset, items, keep)
+
+    def sync_from_preferences(self):
+        """Sync the model selector when Preferences → AI changes service,
+        model, endpoint, or refreshes the model list."""
+        preset = self._active_preset()
+        s = app_settings()
+        base = (s.value(base_url_key(preset.id), preset.base_url) or "").strip()
+        keep = (s.value(model_key(preset.id), "") or "").strip()
+        cached = get_cached_models(preset.id)
+        service_changed = (
+            preset.id != self._loaded_preset_id or base != self._loaded_base_url)
+        self._loaded_preset_id = preset.id
+        self._loaded_base_url = base
+        self._populate_model_combo(preset, cached, keep)
         self._refresh_context_ui()
+        if service_changed and not cached:
+            self._fetch_models_async()
 
     def _clear_conversation(self):
         if self._streaming:
@@ -2493,6 +2730,10 @@ class AIChatPane(QWidget):
         self._followup_chain = 0
         self._messages.clear()
         self._entries.clear()
+        self._thinking_traces.clear()
+        self._active_thinking_id = None
+        self._thinking_flush_timer.stop()
+        self._thinking_dirty = False
         self._history.reset()
         self._reloaded_tabs.clear()
         self._pending_system_reminders.clear()

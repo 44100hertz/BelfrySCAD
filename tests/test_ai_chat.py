@@ -8,7 +8,10 @@ import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from belfryscad.window.ai_chat import diff_to_html
+from belfryscad.window.ai_chat import (
+    _ThinkingTrace, diff_to_html, format_thinking_markdown,
+)
+from belfryscad.window.ai_providers import get_cached_models, set_cached_models
 
 
 class TestDiffToHtml:
@@ -67,3 +70,38 @@ class TestDiffToHtml:
 
     def test_monospace_wrapper(self):
         assert "Menlo" in diff_to_html("+x")
+
+
+class TestThinkingMarkdown:
+    def test_active_collapsed(self):
+        t = _ThinkingTrace(text="checking wall lean", duration_s=None, expanded=False)
+        md = format_thinking_markdown("0", t)
+        assert md == "[▸ Thinking…](thinking://0)"
+
+    def test_active_expanded(self):
+        t = _ThinkingTrace(text="line 1\n\nline 2", duration_s=None, expanded=True)
+        md = format_thinking_markdown("2", t)
+        assert md.startswith("[▾ Thinking…](thinking://2)\n\n")
+        assert "> line 1\n>\n> line 2" in md
+
+    def test_done_singular_and_plural(self):
+        t1 = _ThinkingTrace(text="ok", duration_s=1, expanded=False)
+        assert format_thinking_markdown("1", t1) == "[▸ Thought for 1 second](thinking://1)"
+        t5 = _ThinkingTrace(text="ok", duration_s=5, expanded=False)
+        assert format_thinking_markdown("3", t5) == "[▸ Thought for 5 seconds](thinking://3)"
+
+    def test_expanded_escapes_unclosed_markdown(self):
+        t = _ThinkingTrace(text="```openscad\ncube(1);", duration_s=2, expanded=True)
+        md = format_thinking_markdown("4", t)
+        assert "```" not in md
+        assert "\\`\\`\\`openscad" in md
+
+
+class TestModelCache:
+    def test_roundtrip_and_copy(self):
+        items = [("model-a", "model-a"), ("model-b  (vision)", "model-b")]
+        set_cached_models("test_preset_cache", items)
+        got = get_cached_models("test_preset_cache")
+        assert got == items
+        got.append(("mutated", "mutated"))
+        assert get_cached_models("test_preset_cache") == items

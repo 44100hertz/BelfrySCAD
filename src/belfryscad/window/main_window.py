@@ -7186,6 +7186,8 @@ class MainWindow(QMainWindow):
             vp.update()
         if hasattr(self, "_act_stereo"):
             self._apply_stereo()
+        if hasattr(self, "_ai_chat_pane"):
+            self._ai_chat_pane.sync_from_preferences()
 
     @staticmethod
     def _apply_preferences_to_tab(tab, font: QFont, indent: int, show_guide: bool,

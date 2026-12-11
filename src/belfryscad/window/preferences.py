@@ -27,8 +27,8 @@ from belfryscad.window.data_viewer_common import (
 )
 from belfryscad.window.ai_secrets import get_api_key, set_api_key, delete_api_key
 from belfryscad.window.ai_providers import (
-    PRESETS, base_url_key, list_model_capabilities, list_models, model_key,
-    preset_for,
+    PRESETS, base_url_key, get_cached_models, list_model_capabilities,
+    list_models, model_key, preset_for, set_cached_models,
 )
 from belfryscad.window.ai_cli import CLI_PATH_KEY
 from belfryscad.window.ai_setup import (SETUP_STEPS, WIKI_URL, claude_route, friendly_error,
@@ -775,6 +775,8 @@ class PreferencesDialog(QDialog):
             self._ai_base_url.setPlaceholderText(p.base_url or "https://…/v1")
 
             self._ai_model.clear()
+            for label, mid in get_cached_models(p.id):
+                self._ai_model.addItem(label, mid)
             self._ai_model.setEditText(s.value(model_key(p.id), ""))
             self._ai_model.lineEdit().setPlaceholderText(p.model_hint)
 
@@ -953,6 +955,7 @@ class PreferencesDialog(QDialog):
                 f"None of this server's {hidden} models support tool calling.")
             return
 
+        cached_items: list[tuple[str, str]] = []
         self._loading_ai = True
         try:
             self._ai_model.clear()
@@ -961,9 +964,11 @@ class PreferencesDialog(QDialog):
                 # kept in item data -- see _current_model_id.
                 label = m + ("  (vision)" if "vision" in caps.get(m, set()) else "")
                 self._ai_model.addItem(label, m)
+                cached_items.append((label, m))
             self._ai_model.setEditText(keep or models[0])
         finally:
             self._loading_ai = False
+        set_cached_models(p.id, cached_items)
         self._save_ai_model()
         note = f"{len(models)} usable models."
         if hidden:
