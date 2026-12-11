@@ -335,6 +335,101 @@ def trim_messages_for_context(
     return out
 
 
+COMPACT_SYSTEM_PROMPT = """\
+You are compacting a BelfrySCAD CAD design conversation so work can continue \
+in a fresh context window without losing important details.
+
+Write a concise, dense engineering handoff in Markdown covering:
+1. **Goal & Decisions**: What the user is building, constraints, and any \
+explicit decisions or preferences they gave (including `ask_user` answers).
+2. **Files & Current State**: Exact `.scad` filenames modified or created, \
+key modules/parameters/values, and how the parts fit together.
+3. **Findings & Gotchas**: Geometry, visual, or render observations — what \
+already works, what failed or was rejected, and any pitfalls discovered.
+4. **Next Steps / Open Tweaks**: What remains to be adjusted or verified.
+
+Rules:
+- Be concrete and accurate; preserve exact file names, module names, and \
+parameter values.
+- Do not invent facts or copy entire source files (the assistant can re-read \
+open tabs as needed).
+- Output only the handoff summary, no preamble or meta-commentary."""
+
+
+def _truncate_middle(text: str, max_chars: int) -> str:
+    if max_chars <= 0 or len(text) <= max_chars:
+        return text
+    head = max_chars * 2 // 3
+    tail = max_chars - head
+    omitted = len(text) - head - tail
+    return f"{text[:head]}\n… [{omitted} chars omitted] …\n{text[-tail:]}"
+
+
+def format_messages_for_compaction(
+    messages: list[ChatMessage],
+    max_tool_chars: int = 2000,
+) -> str:
+    """Flatten a conversation into a compact plain-text transcript for
+    summarization. Strips base64 images and chain-of-thought reasoning so
+    even a nearly-full context fits comfortably, and avoids sending tool_use /
+    tool_result blocks when calling the model with `tools=[]`."""
+    blocks: list[str] = []
+    for idx, m in enumerate(messages):
+        if _is_synthetic_image_msg(messages, idx):
+            if m.images:
+                blocks.append(f"[Tool returned {len(m.images)} image(s)]")
+            continue
+        if m.role == "user":
+            text = m.text.strip()
+            img_note = f" [{len(m.images)} image(s) attached]" if m.images else ""
+            if text or img_note:
+                blocks.append(f"USER:{img_note}\n{text}" if text else f"USER:{img_note}")
+        elif m.role == "assistant":
+            parts: list[str] = []
+            if m.text.strip():
+                parts.append(m.text.strip())
+            for tc in m.tool_calls:
+                args = _truncate_middle(json.dumps(tc.arguments, default=str), 400)
+                parts.append(f"[called {tc.name}({args})]")
+            if parts:
+                blocks.append("ASSISTANT:\n" + "\n".join(parts))
+        elif m.role == "tool":
+            name = m.tool_name or "tool"
+            body = _truncate_middle(m.text.strip(), max_tool_chars)
+            if body:
+                blocks.append(f"TOOL ({name}):\n{body}")
+    transcript = "\n\n".join(blocks)
+    return (
+        "Summarize the following BelfrySCAD conversation into a compact "
+        "handoff for continuing the work:\n\n"
+        f"{transcript}"
+    )
+
+
+def build_compacted_messages(summary: str) -> list[ChatMessage]:
+    """Build a fresh message list from a compaction summary, using a strict
+    user -> assistant pair so the next user message alternates cleanly on
+    every provider."""
+    clean = (summary or "").strip()
+    return [
+        ChatMessage(
+            role="user",
+            text=(
+                "[Compacted conversation summary — earlier turns were "
+                "summarized to free context]\n\n"
+                f"{clean}"
+            ),
+        ),
+        ChatMessage(
+            role="assistant",
+            text=(
+                "Understood. I have the summary of our work so far and will "
+                "re-read any open tabs before making further edits."
+            ),
+        ),
+    ]
+
+
 def _decoded_lines(resp) -> Iterator[str]:
     for raw in resp:
         yield raw.decode("utf-8", errors="replace").rstrip("\r\n")

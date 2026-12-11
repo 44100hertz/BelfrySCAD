@@ -85,10 +85,10 @@ class TestLibraryTools:
 
 class TestOpenScriptTools:
     def test_list(self, tmp_path):
-        tabs = [TabSnapshot(1, "a.scad", "/tmp/a.scad", False, "cube(1);")]
+        tabs = [TabSnapshot(1, "a.scad", "/tmp/a.scad", False, "cube(1);", active=True)]
         data = json.loads(list_open_scripts(_ctx(tmp_path, tabs)))
         assert data == [{"id": 1, "name": "a.scad", "path": "/tmp/a.scad",
-                         "modified": False}]
+                         "modified": False, "active": True}]
 
     def test_list_when_none_open(self, tmp_path):
         assert "No scripts" in list_open_scripts(_ctx(tmp_path))
@@ -590,3 +590,81 @@ class TestDescribeViewOrientation:
         back = describe_view_orientation("back", 90.0, 0.0)
         assert "camera on +Y looking toward -Y" in back
         assert "screen right = -X, screen up = +Z" in back
+
+
+class TestHistoryTrackerMessagesSnapshot:
+    def test_messages_snapshot_preserved_across_turns_and_rewind(self):
+        from belfryscad.window.ai_tools import HistoryTracker
+        h = HistoryTracker()
+        pre_msgs = ["m0"]
+        h.begin_ai_turn("first edit", len(pre_msgs), 0, messages_snapshot=pre_msgs)
+        h.record_ai_file_change(1, "port.scad", "old", "new1", summary="edit 1")
+        post_msgs = ["m0", "m1", "m2"]
+        h.finalize_ai_turn(len(post_msgs), 2, messages_snapshot=post_msgs)
+
+        # Even if caller mutates/compacts its own list later, snapshots stay intact.
+        pre_msgs.clear()
+        post_msgs[:] = ["compacted_u", "compacted_a"]
+
+        snap0 = h.snapshot_at(0)
+        snap1 = h.snapshot_at(1)
+        assert snap0 is not None and snap0.messages_snapshot == ["m0"]
+        assert snap1 is not None and snap1.messages_snapshot == ["m0", "m1", "m2"]
+
+    def test_action_label_overrides_turn_label_like_micro_commit(self):
+        from belfryscad.window.ai_tools import HistoryTracker
+        h = HistoryTracker()
+        h.begin_ai_turn("Can you please update the tub wall and port?", 0, 0)
+        h.record_ai_file_change(
+            1, "tub.scad", "old", "new1", summary="widen wall",
+            action_label="update tub.scad",
+        )
+        assert h.snapshot_at(1).label == "Turn 1: update tub.scad"
+        h.record_ai_file_change(
+            2, "port.scad", "p0", "p1", summary="resize port",
+            action_label="resize port",
+        )
+        assert h.snapshot_at(1).label == "Turn 1: update tub.scad; resize port"
+        h.finalize_ai_turn(2, 2)
+
+        # Omitting action_label falls back to the prompt snippet.
+        h.begin_ai_turn("tweak chamfer", 2, 2)
+        h.record_ai_file_change(1, "tub.scad", "new1", "new2")
+        assert h.snapshot_at(2).label == "Turn 2: tweak chamfer"
+
+
+class TestSteerChannel:
+    def test_queue_and_pop_queued(self):
+        from belfryscad.window.ai_tools import SteerChannel
+        ch = SteerChannel()
+        assert not ch.has_pending()
+        assert not ch.is_steering()
+        ch.enqueue("make it taller", "make it taller", raw_text="make it taller")
+        assert ch.has_pending()
+        assert not ch.is_steering()
+        # Not promoted to steer yet -> pop_steer returns None.
+        assert ch.pop_steer() is None
+        popped = ch.pop_queued()
+        assert popped == ("make it taller", "make it taller", [], "make it taller")
+        assert not ch.has_pending()
+
+    def test_promote_to_steer_and_merge_extra(self):
+        from belfryscad.window.ai_tools import SteerChannel
+        ch = SteerChannel()
+        ch.enqueue("stop widening", "stop widening", raw_text="stop widening")
+        assert ch.promote_to_steer(
+            extra_shown="keep 40mm", extra_sent="keep 40mm", extra_raw="keep 40mm"
+        )
+        assert ch.is_steering()
+        steered = ch.pop_steer()
+        assert steered == ("stop widening\nkeep 40mm", "stop widening\n\nkeep 40mm", [])
+        assert not ch.has_pending()
+        assert not ch.is_steering()
+
+    def test_clear_returns_raw_text(self):
+        from belfryscad.window.ai_tools import SteerChannel
+        ch = SteerChannel()
+        ch.enqueue("try fillet", "try fillet", raw_text="try fillet")
+        assert ch.clear() == "try fillet"
+        assert not ch.has_pending()
+        assert ch.clear() == ""

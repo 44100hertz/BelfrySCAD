@@ -25,8 +25,9 @@ from PySide6.QtWidgets import (
 )
 
 from belfryscad.window.ai_providers import (
-    PRESETS, PROVIDERS, ChatMessage, ToolCall, base_url_key,
-    estimate_context_tokens, format_token_count, model_key, preset_for,
+    COMPACT_SYSTEM_PROMPT, PRESETS, PROVIDERS, ChatMessage, ToolCall,
+    base_url_key, build_compacted_messages, estimate_context_tokens,
+    format_messages_for_compaction, format_token_count, model_key, preset_for,
     trim_messages_for_context,
 )
 from belfryscad.window.ai_cli import ClaudeCliSession, find_claude_cli
@@ -42,7 +43,7 @@ from belfryscad.window.ai_tools import (
     MODE_ACCEPT, MODE_AUTO, MODE_LABELS, MODE_MANUAL, MODE_PLAN, MODES,
     TRIGGER_RENDER,
     SYSTEM_PROMPT, TOOLS, AIToolContext, Followup, HistoryTracker, Proposal,
-    ToolImage, TurnSnapshot, run_tool,
+    SteerChannel, ToolImage, TurnSnapshot, run_tool,
 )
 from belfryscad.window.console import ConsoleWidget
 
@@ -108,14 +109,20 @@ def _build_turn_meter(ctx: AIToolContext, mode: str,
                       context_tokens: int = 0, exact: bool = False) -> str:
     """Compact one-line live environment meter prepended to each user turn."""
     tabs = ctx.open_tabs or []
+    cur = next((t for t in tabs if t.active), tabs[0] if tabs else None)
     if tabs:
+        shown = list(tabs[:4])
+        if cur is not None and cur not in shown:
+            shown = [cur, *tabs[:3]]
         tab_bits = ", ".join(
-            f"#{t.id} {t.name} ({len(t.text.splitlines())}L"
+            f"#{t.id} {t.name}"
+            + (" [active]" if t is cur else "")
+            + f" ({len(t.text.splitlines())}L"
             + (", unsaved)" if t.modified else ")")
-            for t in tabs[:4]
+            for t in shown
         )
-        if len(tabs) > 4:
-            tab_bits += f", +{len(tabs) - 4} more"
+        if len(tabs) > len(shown):
+            tab_bits += f", +{len(tabs) - len(shown)} more"
     else:
         tab_bits = "none"
     if ctx.render_error:
@@ -124,25 +131,46 @@ def _build_turn_meter(ctx: AIToolContext, mode: str,
         render_state = "OK"
     else:
         render_state = "none"
-    parts = [
+    parts = []
+    if cur is not None:
+        parts.append(f"active: #{cur.id} {cur.name}")
+        if cur.overrides:
+            ov_bits = ", ".join(f"{k}={v!r}" for k, v in list(cur.overrides.items())[:6])
+            if len(cur.overrides) > 6:
+                ov_bits += f", +{len(cur.overrides) - 6} more"
+            parts.append(f"customizer overrides: {ov_bits}")
+    parts.extend([
         f"tabs: {tab_bits}",
         f"render: {render_state}",
         f"mode: {MODE_LABELS.get(mode, mode)}",
-    ]
+    ])
     if context_tokens > 0:
         parts.append(f"context: {format_token_count(context_tokens, exact=exact)}")
     return "[BelfrySCAD | " + " | ".join(parts) + "]"
 
 
+def _clean_tool_description(arguments: dict | None) -> str:
+    if not arguments:
+        return ""
+    desc = " ".join(str(arguments.get("description") or "").split())
+    if len(desc) > 60:
+        desc = desc[:57] + "…"
+    return desc
+
+
 def _format_tool_call_note(name: str, arguments: dict | None) -> str:
     """Compact one-line summary of a tool call for the transcript log."""
-    if name == "run_python" and arguments and isinstance(arguments.get("code"), str):
-        lines = [ln.strip() for ln in arguments["code"].splitlines() if ln.strip() and not ln.strip().startswith("#")]
-        first = lines[0] if lines else "…"
-        if len(first) > 48:
-            first = first[:48] + "…"
-        extra = f" (+{len(lines) - 1} lines)" if len(lines) > 1 else ""
-        return f"run_python: {first}{extra}"
+    if name == "run_python":
+        desc = _clean_tool_description(arguments)
+        if desc:
+            return f"python: {desc}"
+        code = (arguments or {}).get("code")
+        if isinstance(code, str):
+            n_lines = sum(1 for ln in code.splitlines() if ln.strip()) or len(code.splitlines())
+        else:
+            n_lines = 0
+        unit = "line" if n_lines == 1 else "lines"
+        return f"python: {n_lines} {unit}"
     if not arguments:
         return f"{name}()"
     parts = []
@@ -205,7 +233,8 @@ class _AIWorker(QObject):
     context_updated = Signal(int, bool)  # (tokens, exact)
     thinking = Signal()              # waiting on the model, nothing to show yet
     waiting_for_review = Signal(bool)    # paused waiting for user Accept/Reject
-    tool_started = Signal(str, str)  # (tool name, compact call summary)
+    tool_started = Signal(str, str, str)  # (tool name, compact call summary, description)
+    steer_consumed = Signal(str)          # shown text of a steered message injected mid-turn
     proposal_ready = Signal(object)  # Proposal
     followup_ready = Signal(object)  # Followup, or None to cancel
     errored = Signal(str)
@@ -218,7 +247,8 @@ class _AIWorker(QObject):
                  logger: AISessionLogger | None = None,
                  proposal_gate: _ProposalGate | None = None,
                  scratchpad: PythonScratchpad | None = None,
-                 system_prompt: str = MINIMAL_SYSTEM_PROMPT):
+                 system_prompt: str = MINIMAL_SYSTEM_PROMPT,
+                 steer_channel: SteerChannel | None = None):
         super().__init__()
         self._provider = provider
         self._base_url = base_url
@@ -239,6 +269,7 @@ class _AIWorker(QObject):
         self._proposal_gate = proposal_gate
         self._scratchpad = scratchpad or PythonScratchpad()
         self._system_prompt = system_prompt
+        self._steer_channel = steer_channel
         self._final_assistant_text = ""
         self._final_assistant_reasoning = ""
         self._final_assistant_reasoning_details: list[dict] = []
@@ -380,7 +411,8 @@ class _AIWorker(QObject):
                 if self._cancel.is_set():
                     return
                 summary = _format_tool_call_note(call.name, call.arguments)
-                self.tool_started.emit(call.name, summary)
+                desc = _clean_tool_description(call.arguments) if call.name == "run_python" else ""
+                self.tool_started.emit(call.name, summary, desc)
                 if self._logger is not None:
                     self._logger.log("tool_call", name=call.name,
                                      call_id=call.id, arguments=call.arguments)
@@ -499,6 +531,16 @@ class _AIWorker(QObject):
                     images=[(b64, mime) for _cap, b64, mime in pending_images],
                     synthetic=True,
                 ))
+            if self._steer_channel is not None and not self._cancel.is_set():
+                steered = self._steer_channel.pop_steer()
+                if steered is not None:
+                    s_shown, s_sent, s_imgs = steered
+                    self._messages.append(ChatMessage(
+                        role="user", text=s_sent, images=s_imgs))
+                    if self._logger is not None:
+                        self._logger.log(
+                            "user_steer", text=s_sent, image_count=len(s_imgs))
+                    self.steer_consumed.emit(s_shown)
             _round += 1
 
     def _run_cli_turn(self):
@@ -513,10 +555,55 @@ class _AIWorker(QObject):
             if ev.kind == "text_delta":
                 self.text_delta.emit(ev.text)
             elif ev.kind == "tool_running":
-                self.tool_started.emit(ev.text, f"{ev.text}()")
+                self.tool_started.emit(ev.text, f"{ev.text}()", "")
             elif ev.kind == "error":
                 self.errored.emit(ev.error or "unknown error")
                 return
+
+
+class _CompactWorker(QObject):
+    """Runs a single tool-free summarization call on a background thread to
+    compact the conversation history."""
+
+    summary_ready = Signal(str)
+    errored = Signal(str)
+    done = Signal()
+
+    def __init__(self, provider: str, base_url: str, api_key: str, model: str,
+                 transcript_text: str, cancel: threading.Event):
+        super().__init__()
+        self._provider = provider
+        self._base_url = base_url
+        self._api_key = api_key
+        self._model = model
+        self._transcript_text = transcript_text
+        self._cancel = cancel
+
+    @Slot()
+    def run(self):
+        try:
+            stream = PROVIDERS[self._provider]
+            parts: list[str] = []
+            for ev in stream(
+                self._base_url, self._api_key, self._model,
+                [ChatMessage(role="user", text=self._transcript_text)],
+                [],
+                COMPACT_SYSTEM_PROMPT,
+                self._cancel,
+            ):
+                if self._cancel.is_set():
+                    return
+                if ev.kind == "text_delta" and ev.text:
+                    parts.append(ev.text)
+                elif ev.kind == "error":
+                    self.errored.emit(ev.error or "unknown error")
+                    return
+            if not self._cancel.is_set():
+                self.summary_ready.emit("".join(parts).strip())
+        except Exception as e:  # noqa: BLE001 -- surfaced in the pane
+            self.errored.emit(str(e))
+        finally:
+            self.done.emit()
 
 
 def resolve_anthropic_transport() -> tuple[str, str]:
@@ -700,6 +787,7 @@ class HistoryRewindDialog(QDialog):
         layout.addWidget(self._meta_label)
 
         self._tabs = QTabWidget()
+        self._tab_ids: list[int] = []
         layout.addWidget(self._tabs, 1)
 
         buttons = QHBoxLayout()
@@ -710,7 +798,7 @@ class HistoryRewindDialog(QDialog):
         self._revert_btn.clicked.connect(self._on_revert_files)
         buttons.addWidget(self._revert_btn)
 
-        self._rewind_btn = QPushButton("Rewind AI & Files to Here")
+        self._rewind_btn = QPushButton("Rewind AI && Files to Here")
         self._rewind_btn.setToolTip(
             "Restore the tracked editor buffers AND rewind the AI conversation back to this point.")
         self._rewind_btn.clicked.connect(self._on_rewind_all)
@@ -744,10 +832,31 @@ class HistoryRewindDialog(QDialog):
         self._turn_combo.blockSignals(False)
         self._render_selected_turn()
 
+    def _current_tab_id(self) -> int | None:
+        idx = self._tabs.currentIndex()
+        if 0 <= idx < len(self._tab_ids):
+            return self._tab_ids[idx]
+        return None
+
+    def _restore_tab_selection(self, prev_tab_id: int | None,
+                               preferred_ids: list[int] | None = None):
+        if prev_tab_id is not None and prev_tab_id in self._tab_ids:
+            self._tabs.setCurrentIndex(self._tab_ids.index(prev_tab_id))
+            return
+        if preferred_ids:
+            for tid in preferred_ids:
+                if tid in self._tab_ids:
+                    self._tabs.setCurrentIndex(self._tab_ids.index(tid))
+                    return
+        if self._tab_ids:
+            self._tabs.setCurrentIndex(0)
+
     def _render_selected_turn(self):
+        prev_tab_id = self._current_tab_id()
         turn_idx = self._selected_turn_index()
         snap = self._history.snapshot_at(turn_idx)
         self._tabs.clear()
+        self._tab_ids.clear()
         if snap is None:
             return
         turns = self._history.turns()
@@ -768,6 +877,8 @@ class HistoryRewindDialog(QDialog):
                     view.setPlainText(text)
                 view.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
                 self._tabs.addTab(view, name or "script")
+                self._tab_ids.append(tab_id)
+            self._restore_tab_selection(prev_tab_id)
             return
 
         cum = self._cumulative.isChecked()
@@ -779,32 +890,35 @@ class HistoryRewindDialog(QDialog):
         )
 
         changed_ids = self._history.files_changed_in_turn(turn_idx, cumulative=cum)
-        if not changed_ids:
-            view = QTextBrowser()
-            view.setPlainText("(No file differences for this comparison.)")
-            self._tabs.addTab(view, "No changes")
-            return
-
+        changed_set = set(changed_ids)
         base_idx = 0 if cum else turn_idx - 1
         base_snap = self._history.snapshot_at(base_idx)
-        for tab_id in changed_ids:
-            name, cur_text, _opened = snap.files[tab_id]
+        for tab_id, (name, cur_text, _opened) in snap.files.items():
             prev_text = base_snap.files.get(tab_id, ("", None, False))[1] if base_snap else None
-            diff_text = self._history.diff_for(turn_idx, tab_id, cumulative=cum)
+            is_changed = tab_id in changed_set
             view = QTextBrowser()
-            if diff_text:
-                view.setHtml(diff_to_html(diff_text, view.palette().base().color()))
-            elif cur_text is None:
-                view.setPlainText("(Tab removed / closed at this point.)")
+            if is_changed:
+                diff_text = self._history.diff_for(turn_idx, tab_id, cumulative=cum)
+                if diff_text:
+                    view.setHtml(diff_to_html(diff_text, view.palette().base().color()))
+                elif cur_text is None:
+                    view.setPlainText("(Tab removed / closed at this point.)")
+                else:
+                    view.setPlainText("(No textual diff.)")
             else:
-                view.setPlainText("(No textual diff.)")
+                view.setPlainText("(No changes to this file in this comparison.)")
             view.setLineWrapMode(QTextBrowser.LineWrapMode.NoWrap)
             tab_label = name or "script"
-            if prev_text is None and cur_text is not None:
-                tab_label = f"{tab_label} (new)"
-            elif cur_text is None:
-                tab_label = f"{tab_label} (removed)"
+            if is_changed:
+                if prev_text is None and cur_text is not None:
+                    tab_label = f"* {tab_label} (new)"
+                elif cur_text is None:
+                    tab_label = f"* {tab_label} (removed)"
+                else:
+                    tab_label = f"* {tab_label}"
             self._tabs.addTab(view, tab_label)
+            self._tab_ids.append(tab_id)
+        self._restore_tab_selection(prev_tab_id, preferred_ids=changed_ids)
 
     def _on_revert_files(self):
         self.revert_files_requested.emit(self._selected_turn_index())
@@ -865,9 +979,10 @@ class _ChatInput(QPlainTextEdit):
     images_added = Signal(list)   # [(name, b64, mime)]
     text_added = Signal(list)     # [(name, language, text)]
 
-    def __init__(self, on_send, parent=None):
+    def __init__(self, on_send, on_escape=None, parent=None):
         super().__init__(parent)
         self._on_send = on_send
+        self._on_escape = on_escape
         self.setAcceptDrops(True)
 
     def _harvest(self, mime):
@@ -941,6 +1056,9 @@ class _ChatInput(QPlainTextEdit):
             super().insertFromMimeData(source)
 
     def keyPressEvent(self, event):
+        if event.key() == Qt.Key.Key_Escape and self._on_escape is not None:
+            if self._on_escape():
+                return
         if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
                 # Fall through to the default newline insertion, but strip
@@ -992,8 +1110,18 @@ class AIChatPane(QWidget):
         self._history_dialog: HistoryRewindDialog | None = None
         self._thread: QThread | None = None
         self._worker: _AIWorker | None = None
+        self._compact_worker: _CompactWorker | None = None
+        self._compact_before_tokens = 0
+        self._compact_before_exact = False
         self._cancel = threading.Event()
         self._streaming = False
+        self._context_tokens = 0
+        self._context_exact = False
+        self._current_tool_desc = ""
+        self._steer = SteerChannel()
+        self._active_turn_rewind: dict | None = None
+        self._quick_rewind: dict | None = None
+        self._last_turn_canceled = False
         # An ask_user answer that arrived while a turn was still running.
         self._pending_user_text = ""
         # Images attached to the message being sent, handed to start_turn.
@@ -1036,6 +1164,19 @@ class AIChatPane(QWidget):
         top.addWidget(self._provider)
 
         top.addStretch()
+        # Persistent context usage readout so the user can see when a model is
+        # approaching its effective context even after a turn finishes.
+        self._context_label = QLabel()
+        self._context_label.hide()
+        top.addWidget(self._context_label)
+
+        self._compact_btn = QPushButton("Compact")
+        self._compact_btn.setToolTip(
+            "Summarize earlier turns into a compact handoff to free context "
+            "while keeping your current edits.")
+        self._compact_btn.clicked.connect(self._compact_conversation)
+        top.addWidget(self._compact_btn)
+
         self._clear_btn = QPushButton("Clear")
         self._clear_btn.clicked.connect(self._clear_conversation)
         top.addWidget(self._clear_btn)
@@ -1059,8 +1200,6 @@ class AIChatPane(QWidget):
         self._status_timer.setInterval(1000)
         self._status_timer.timeout.connect(self._tick_status)
         self._status_text = ""
-        self._context_tokens = 0
-        self._context_exact = False
 
         # Review bar: hidden until the model proposes something.
         self._review_bar = QWidget()
@@ -1112,6 +1251,23 @@ class AIChatPane(QWidget):
         self._followup_bar.hide()
         layout.addWidget(self._followup_bar)
 
+        # Queued / steering message bar: shown when a message is waiting to
+        # send after the current turn or to steer after the next tool call.
+        self._queue_bar = QWidget()
+        q_row = QHBoxLayout(self._queue_bar)
+        q_row.setContentsMargins(0, 0, 0, 0)
+        q_row.setSpacing(6)
+        self._queue_label = QLabel()
+        self._queue_label.setWordWrap(True)
+        q_row.addWidget(self._queue_label, 1)
+        cancel_q = QPushButton("✕")
+        cancel_q.setFlat(True)
+        cancel_q.setToolTip("Cancel queued message and return it to the input box")
+        cancel_q.clicked.connect(self._on_cancel_queued)
+        q_row.addWidget(cancel_q)
+        self._queue_bar.hide()
+        layout.addWidget(self._queue_bar)
+
         bottom = QHBoxLayout()
         bottom.setSpacing(6)
         # Attachment bar: hidden until something is dropped or pasted.
@@ -1127,16 +1283,26 @@ class AIChatPane(QWidget):
         # [(name, kind, payload)] -- kind "image": (b64, mime); "text": (lang, body)
         self._attachments: list[tuple] = []
 
-        self._input = _ChatInput(self._on_send)
+        self._input = _ChatInput(self._on_send, on_escape=self._on_escape)
         self._input.images_added.connect(self._on_images_added)
         self._input.text_added.connect(self._on_text_added)
-        self._input.setPlaceholderText("Ask about your model…  (Return to send, Shift+Return for a new line)")
+        self._input.setPlaceholderText("Ask about your model…  (Return to send, Shift+Return for a new line, Esc to stop)")
         self._input.setMaximumHeight(72)
         bottom.addWidget(self._input, 1)
+
+        btn_col = QVBoxLayout()
+        btn_col.setContentsMargins(0, 0, 0, 0)
+        btn_col.setSpacing(4)
         self._send_btn = QPushButton("Send")
         self._send_btn.clicked.connect(self._on_send)
-        bottom.addWidget(self._send_btn)
+        btn_col.addWidget(self._send_btn)
+        self._stop_btn = QPushButton("Stop")
+        self._stop_btn.clicked.connect(self._on_stop_clicked)
+        btn_col.addWidget(self._stop_btn)
+        bottom.addLayout(btn_col)
         layout.addLayout(bottom)
+        self._refresh_context_ui()
+        self._refresh_action_buttons()
 
     # -- transcript helpers -------------------------------------------------
 
@@ -1257,18 +1423,46 @@ class AIChatPane(QWidget):
     # -- sending ------------------------------------------------------------
 
     def _on_send(self):
-        if self._streaming:
-            self._cancel_turn()
-            return
         text = self._input.toPlainText().strip()
+        if self._streaming:
+            can_steer = (self._compact_worker is None and self._cli_session is None)
+            if self._steer.has_pending():
+                if can_steer and not self._steer.is_steering():
+                    extra_shown, extra_sent, extra_imgs = "", "", []
+                    if text or self._attachments:
+                        self._input.clear()
+                        extra_shown, extra_sent, extra_imgs = self._compose(
+                            text, self._take_attachments())
+                    self._steer.promote_to_steer(
+                        extra_shown, extra_sent, extra_imgs, extra_raw=text)
+                    self._refresh_action_buttons()
+                return
+            if not text and not self._attachments:
+                return
+            self._input.clear()
+            shown, sent, images = self._compose(text, self._take_attachments())
+            self._steer.enqueue(shown, sent, images, raw_text=text)
+            self._refresh_action_buttons()
+            return
         if not text and not self._attachments:
             return
         if self.before_send_check is not None and not self.before_send_check():
             return
         self._input.clear()
-        self._followup_chain = 0     # user is engaged again
         shown, sent, images = self._compose(text, self._take_attachments())
-        self._pending_images = images
+        self._dispatch_user_message(text, shown, sent, images)
+
+    def _dispatch_user_message(self, raw_text: str, shown: str, sent: str,
+                               images: list[tuple[str, str]]):
+        self._quick_rewind = None
+        self._active_turn_rewind = {
+            "raw_text": raw_text,
+            "messages": list(self._messages),
+            "entry_count": len(self._entries),
+            "history_turn_idx": len(self._history.turns()) - 1,
+        }
+        self._followup_chain = 0     # user is engaged again
+        self._pending_images = list(images)
         # The transcript gets the summary, the model the whole thing: a 60k
         # file pasted into the log would bury the conversation it belongs to.
         self._say(shown, kind="user")
@@ -1276,7 +1470,125 @@ class AIChatPane(QWidget):
         # new message even if they'd scrolled up, unlike arriving output,
         # which only follows when already at the bottom.
         self._scroll_to_end()
+        self._refresh_action_buttons()
         self.send_requested.emit(sent)
+
+    def _on_escape(self) -> bool:
+        if self._streaming:
+            self._cancel_turn()
+            return True
+        return False
+
+    def _on_stop_clicked(self):
+        if self._streaming:
+            self._cancel_turn()
+        elif self._quick_rewind is not None:
+            self._perform_quick_rewind()
+
+    def _on_cancel_queued(self):
+        restored = self._steer.clear()
+        if restored and not self._input.toPlainText().strip():
+            self._input.setPlainText(restored)
+        self._refresh_action_buttons()
+
+    @Slot(str)
+    def _on_steer_consumed(self, shown: str):
+        self._say(shown, kind="user")
+        self._scroll_to_end()
+        self._refresh_action_buttons()
+
+    def _perform_quick_rewind(self):
+        rw = self._quick_rewind
+        if rw is None or self._streaming:
+            return
+        self._quick_rewind = None
+        prev_hist_idx = rw["history_turn_idx"]
+        cur_hist_idx = len(self._history.turns()) - 1
+        if cur_hist_idx > prev_hist_idx:
+            target_idx = max(0, prev_hist_idx)
+            snap = self._history.snapshot_at(target_idx)
+            if snap is not None:
+                self.restore_snapshot_requested.emit(snap)
+                self._history.rewind_to(target_idx)
+        self._messages = list(rw["messages"])
+        self._entries = self._entries[:rw["entry_count"]]
+        self._pending_system_reminders.clear()
+        self._reloaded_tabs.clear()
+        self._scratchpad.reset()
+        self._reply_text = ""
+        if self._messages:
+            self._context_tokens = estimate_context_tokens(
+                trim_messages_for_context(self._messages),
+                self._current_system_prompt(),
+                MINIMAL_TOOLS,
+            )
+            self._context_exact = False
+        else:
+            self._context_tokens = 0
+            self._context_exact = False
+        self._render_transcript()
+        self._refresh_history_bar()
+        self._refresh_context_ui()
+        self._refresh_action_buttons()
+        if rw["raw_text"]:
+            self._input.setPlainText(rw["raw_text"])
+            cur = self._input.textCursor()
+            cur.movePosition(QTextCursor.MoveOperation.End)
+            self._input.setTextCursor(cur)
+        self._input.setFocus()
+
+    def _refresh_action_buttons(self):
+        has_q = self._steer.has_pending()
+        steering = self._steer.is_steering()
+        can_steer = (self._compact_worker is None and self._cli_session is None)
+
+        if has_q:
+            preview = self._steer.preview_text()
+            prefix = "Steering after next tool call: " if steering else "Queued: "
+            self._queue_label.setText(f"{prefix}{preview}")
+            self._queue_bar.show()
+        else:
+            self._queue_bar.hide()
+
+        if self._streaming:
+            self._stop_btn.setText("Stop")
+            self._stop_btn.setEnabled(True)
+            self._stop_btn.setToolTip("Stop active AI output or compaction (Esc).")
+            if not has_q:
+                self._send_btn.setText("Queue")
+                self._send_btn.setEnabled(True)
+                self._send_btn.setToolTip(
+                    "Queue message to send when the AI finishes (Return). "
+                    "Press again to steer mid-turn.")
+            elif can_steer and not steering:
+                self._send_btn.setText("Steer")
+                self._send_btn.setEnabled(True)
+                self._send_btn.setToolTip(
+                    "Inject the queued message right after the next tool call (Return).")
+            elif steering:
+                self._send_btn.setText("Steering…")
+                self._send_btn.setEnabled(False)
+                self._send_btn.setToolTip(
+                    "Steered message will be injected after the next tool call.")
+            else:
+                self._send_btn.setText("Queued")
+                self._send_btn.setEnabled(False)
+                self._send_btn.setToolTip(
+                    "Message will send automatically when the current step finishes.")
+        else:
+            self._send_btn.setText("Send")
+            self._send_btn.setEnabled(True)
+            self._send_btn.setToolTip("Send message (Return).")
+            if self._quick_rewind is not None:
+                self._stop_btn.setText("Rewind")
+                self._stop_btn.setEnabled(True)
+                self._stop_btn.setToolTip(
+                    "Delete the last canceled prompt, put it back in the input box, "
+                    "and revert any edits it made.")
+            else:
+                self._stop_btn.setText("Stop")
+                self._stop_btn.setEnabled(False)
+                self._stop_btn.setToolTip("Stop active AI output or compaction (Esc).")
 
     @staticmethod
     def _compose(text: str, attachments: list):
@@ -1377,7 +1689,10 @@ class AIChatPane(QWidget):
         # earlier turn cleanly drops this turn's messages and transcript entry.
         pre_msg_count = len(self._messages)
         pre_entry_count = max(0, len(self._entries) - 1)
-        self._history.begin_ai_turn(user_text, pre_msg_count, pre_entry_count)
+        self._history.begin_ai_turn(
+            user_text, pre_msg_count, pre_entry_count,
+            messages_snapshot=self._messages,
+        )
 
         meter = _build_turn_meter(
             ctx, self.mode(), self._context_tokens, self._context_exact)
@@ -1397,18 +1712,19 @@ class AIChatPane(QWidget):
             self._mcp_server.context = ctx   # fresh snapshot for CLI tool calls
         self._cancel = threading.Event()
         self._proposal_gate = _ProposalGate()
+        self._current_tool_desc = ""
         self._set_streaming(True)
         self._inline_open = False  # first delta opens its own line
 
-        openscad_compat = bool(s.value("ai/openscadCompat", False, type=bool))
-        sys_prompt = build_minimal_system_prompt(openscad_compat=openscad_compat)
+        sys_prompt = self._current_system_prompt()
         worker = _AIWorker(provider, base_url, api_key, model,
                            self._messages, ctx, self._cancel,
                            cli_session=cli_session, user_text=user_text,
                            images=images, logger=self._logger,
                            proposal_gate=self._proposal_gate,
                            scratchpad=self._scratchpad,
-                           system_prompt=sys_prompt)
+                           system_prompt=sys_prompt,
+                           steer_channel=self._steer)
         thread = QThread()
         worker.moveToThread(thread)
         worker.text_delta.connect(self._on_text_delta, Qt.ConnectionType.QueuedConnection)
@@ -1417,6 +1733,7 @@ class AIChatPane(QWidget):
         worker.thinking.connect(self._on_thinking, Qt.ConnectionType.QueuedConnection)
         worker.waiting_for_review.connect(self._on_waiting_for_review, Qt.ConnectionType.QueuedConnection)
         worker.tool_started.connect(self._on_tool_started, Qt.ConnectionType.QueuedConnection)
+        worker.steer_consumed.connect(self._on_steer_consumed, Qt.ConnectionType.QueuedConnection)
         worker.proposal_ready.connect(self._on_proposal, Qt.ConnectionType.QueuedConnection)
         worker.followup_ready.connect(self._on_followup, Qt.ConnectionType.QueuedConnection)
         worker.errored.connect(self._on_error, Qt.ConnectionType.QueuedConnection)
@@ -1474,10 +1791,18 @@ class AIChatPane(QWidget):
             self._cli_session = None
 
     def _cancel_turn(self):
+        self._last_turn_canceled = True
+        if self._compact_worker is None and self._active_turn_rewind is not None:
+            self._quick_rewind = self._active_turn_rewind
+        if self._steer.has_pending():
+            restored = self._steer.clear()
+            if restored and not self._input.toPlainText().strip():
+                self._input.setPlainText(restored)
         self._cancel.set()
         if self._proposal_gate is not None:
             self._proposal_gate.wake()
         self._say("(canceled)")
+        self._refresh_action_buttons()
 
     def cancel_turn(self):
         """Stop the running turn, if any. For the ask_user dialog: dismissing
@@ -1510,12 +1835,16 @@ class AIChatPane(QWidget):
 
     def _set_streaming(self, on: bool):
         self._streaming = on
-        self._send_btn.setText("Stop" if on else "Send")
+        if on:
+            self._last_turn_canceled = False
         self.busy_changed.emit(on)
+        self._refresh_context_ui()
         if not on:
             self._set_status(None)
-            # Flush an answer that arrived mid-turn. Queued rather than sent
-            # inline: this runs while the finishing turn is still unwinding.
+            if not self._last_turn_canceled:
+                self._active_turn_rewind = None
+            # Flush an answer that arrived mid-turn (ask_user), or a queued
+            # user message if this turn/compaction finished cleanly.
             pending, self._pending_user_text = self._pending_user_text, ""
             if pending:
                 if isinstance(pending, tuple):
@@ -1523,6 +1852,16 @@ class AIChatPane(QWidget):
                 else:
                     t, k = pending, "user"
                 QTimer.singleShot(0, lambda t=t, k=k: self.submit_user_text(t, kind=k))
+            elif not self._last_turn_canceled and self._steer.has_pending():
+                queued = self._steer.pop_queued()
+                if queued is not None:
+                    q_shown, q_sent, q_imgs, q_raw = queued
+                    QTimer.singleShot(
+                        0,
+                        lambda r=q_raw, sh=q_shown, se=q_sent, im=q_imgs:
+                            self._dispatch_user_message(r, sh, se, im),
+                    )
+        self._refresh_action_buttons()
 
     def _set_status(self, text: str | None):
         """Show `text` (plus total turn elapsed time and context usage) in the
@@ -1552,10 +1891,38 @@ class AIChatPane(QWidget):
         if self._awaiting_first_token:
             self._tick_status()
 
+    def _current_system_prompt(self) -> str:
+        s = app_settings()
+        openscad_compat = bool(s.value("ai/openscadCompat", False, type=bool))
+        return build_minimal_system_prompt(openscad_compat=openscad_compat)
+
+    def _refresh_context_ui(self):
+        if self._context_tokens > 0:
+            tok = format_token_count(self._context_tokens, exact=self._context_exact)
+            self._context_label.setText(tok)
+            kind = "reported by provider" if self._context_exact else "estimated"
+            self._context_label.setToolTip(f"Current conversation context ({kind}).")
+            self._context_label.show()
+        else:
+            self._context_label.setText("")
+            self._context_label.hide()
+        preset = preset_for(self._provider.currentData())
+        cli_only = preset.id == "copilot" or self._cli_session is not None
+        can_compact = (not self._streaming) and bool(self._messages) and (not cli_only)
+        self._compact_btn.setEnabled(can_compact)
+        if cli_only:
+            self._compact_btn.setToolTip(
+                "Compaction is managed by the CLI session for this provider.")
+        else:
+            self._compact_btn.setToolTip(
+                "Summarize earlier turns into a compact handoff to free context "
+                "while keeping your current edits.")
+
     @Slot(int, bool)
     def _on_context_updated(self, tokens: int, exact: bool):
         self._context_tokens = tokens
         self._context_exact = exact
+        self._refresh_context_ui()
         if self._status.isVisible():
             self._tick_status()
 
@@ -1571,11 +1938,15 @@ class AIChatPane(QWidget):
         self._reply_text += text
         self._append_inline(text)
 
-    @Slot(str, str)
-    def _on_tool_started(self, name: str, summary: str):
+    @Slot(str, str, str)
+    def _on_tool_started(self, name: str, summary: str, description: str = ""):
+        self._current_tool_desc = description if name == "run_python" else ""
         self._echo("tool", summary)
         self._say(f"⚙ {summary}", kind="note")
-        self._set_status(_TOOL_ACTIVITY.get(name, "Working"))
+        if name == "run_python" and description:
+            self._set_status(f"Python: {description}")
+        else:
+            self._set_status(_TOOL_ACTIVITY.get(name, "Working"))
 
     @Slot()
     def _on_thinking(self):
@@ -1706,7 +2077,9 @@ class AIChatPane(QWidget):
                               summary: str = "", *, opened_by_ai: bool = False):
         self._history.record_ai_file_change(
             tab_id, filename, text_before, text_after,
-            summary=summary, opened_by_ai=opened_by_ai)
+            summary=summary, opened_by_ai=opened_by_ai,
+            action_label=self._current_tool_desc,
+        )
         self._refresh_history_bar()
 
     def _collect_manual_change_reminders(self) -> list[str]:
@@ -1738,6 +2111,7 @@ class AIChatPane(QWidget):
                 changes,
                 message_count=len(self._messages),
                 entry_count=max(0, len(self._entries) - 1),
+                messages_snapshot=self._messages,
             )
             if snap is not None:
                 self._refresh_history_bar()
@@ -1806,6 +2180,7 @@ class AIChatPane(QWidget):
             message_count=len(self._messages),
             entry_count=len(self._entries),
             custom_label=f"Reverted files to step {turn_idx} ({snap.label})",
+            messages_snapshot=self._messages,
         )
         self._pending_system_reminders.append(
             f"[System reminder: The user reverted files back to step {turn_idx} "
@@ -1822,15 +2197,31 @@ class AIChatPane(QWidget):
             return
         self.restore_snapshot_requested.emit(snap)
         self._history.rewind_to(turn_idx)
-        self._messages = self._messages[:snap.message_count]
+        if snap.messages_snapshot is not None:
+            self._messages = list(snap.messages_snapshot)
+        else:
+            self._messages = self._messages[:snap.message_count]
         self._entries = self._entries[:snap.entry_count]
         self._pending_system_reminders.clear()
         self._reloaded_tabs.clear()
         self._scratchpad.reset()
         self._reply_text = ""
+        if self._messages:
+            self._context_tokens = estimate_context_tokens(
+                trim_messages_for_context(self._messages),
+                self._current_system_prompt(),
+                MINIMAL_TOOLS,
+            )
+            self._context_exact = False
+        else:
+            self._context_tokens = 0
+            self._context_exact = False
         self._render_transcript()
         self._say(f"Rewound AI & files to step {turn_idx} ({snap.label}).")
+        self._quick_rewind = None
         self._refresh_history_bar()
+        self._refresh_context_ui()
+        self._refresh_action_buttons()
 
     @Slot(object)
     def _on_proposal(self, proposal: Proposal):
@@ -1891,7 +2282,11 @@ class AIChatPane(QWidget):
             text, self._reply_text = self._reply_text, ""
             self._entries.append(("assistant", text))
             self._render_transcript()
-        self._history.finalize_ai_turn(len(self._messages), len(self._entries))
+        self._history.finalize_ai_turn(
+            len(self._messages), len(self._entries),
+            messages_snapshot=self._messages,
+        )
+        self._current_tool_desc = ""
         self._refresh_history_bar()
         thread, worker = self._thread, self._worker
         self._thread = self._worker = None
@@ -1959,11 +2354,112 @@ class AIChatPane(QWidget):
         self._refresh_review_bar()
         self._show_review_dialog()   # next queued proposal, if any
 
-    # -- misc ---------------------------------------------------------------
+    # -- compaction & misc --------------------------------------------------
+
+    def _compact_conversation(self):
+        """Summarize the conversation so far into a compact handoff so a
+        model near the end of its effective context can keep iterating."""
+        if self._streaming or not self._messages:
+            return
+        preset = preset_for(self._provider.currentData())
+        if preset.id == "copilot" or self._cli_session is not None:
+            self._say("Compaction is managed by the CLI session for this provider.")
+            return
+        provider = preset.protocol
+        s = app_settings()
+        base_url = s.value(base_url_key(preset.id), preset.base_url)
+        model = s.value(model_key(preset.id), "")
+        if provider == "anthropic":
+            transport, api_key = resolve_anthropic_transport()
+            if transport == "cli":
+                self._say("Compaction is managed by the `claude` CLI session.")
+                return
+            if transport == "none":
+                self._say("No way to reach Claude — see Preferences → AI.")
+                return
+            if not model:
+                self._say("No model set for this provider — see Preferences → AI.")
+                return
+        else:
+            api_key = get_api_key(preset.id) or ""
+            if not base_url:
+                self._say("No Base URL set for this service — see Preferences → AI.")
+                return
+            if not model:
+                self._say("No model set for this provider — see Preferences → AI.")
+                return
+
+        self._compact_before_tokens = self._context_tokens or estimate_context_tokens(
+            trim_messages_for_context(self._messages),
+            self._current_system_prompt(),
+            MINIMAL_TOOLS,
+        )
+        self._compact_before_exact = bool(self._context_tokens and self._context_exact)
+        transcript_text = format_messages_for_compaction(self._messages)
+        self._quick_rewind = None
+        self._active_turn_rewind = None
+        self._turn_started_at = time.monotonic()
+        self._cancel = threading.Event()
+        self._set_streaming(True)
+        self._set_status("Compacting context")
+
+        worker = _CompactWorker(
+            provider, base_url, api_key, model, transcript_text, self._cancel)
+        thread = QThread()
+        worker.moveToThread(thread)
+        worker.summary_ready.connect(
+            self._on_compact_summary, Qt.ConnectionType.QueuedConnection)
+        worker.errored.connect(
+            self._on_error, Qt.ConnectionType.QueuedConnection)
+        worker.done.connect(
+            self._on_compact_done, Qt.ConnectionType.QueuedConnection)
+        thread.started.connect(worker.run)
+        self._thread, self._compact_worker = thread, worker
+        self._refresh_action_buttons()
+        thread.start()
+
+    @Slot(str)
+    def _on_compact_summary(self, summary: str):
+        if self._cancel.is_set():
+            return
+        if not summary:
+            self._say("Compaction returned an empty summary; conversation kept as-is.")
+            return
+        self._messages = build_compacted_messages(summary)
+        self._scratchpad.reset()
+        after_tokens = estimate_context_tokens(
+            self._messages, self._current_system_prompt(), MINIMAL_TOOLS)
+        before_str = format_token_count(
+            self._compact_before_tokens, exact=self._compact_before_exact)
+        after_str = format_token_count(after_tokens, exact=False)
+        self._context_tokens = after_tokens
+        self._context_exact = False
+        self._logger.log(
+            "compact",
+            before_tokens=self._compact_before_tokens,
+            after_tokens=after_tokens,
+            summary=summary,
+        )
+        self._say(f"Compacted context ({before_str} → {after_str}).")
+        self._refresh_context_ui()
+
+    @Slot()
+    def _on_compact_done(self):
+        thread, worker = self._thread, self._compact_worker
+        self._thread = self._compact_worker = None
+        if thread is not None:
+            thread.quit()
+            thread.wait(3000)
+        if worker is not None:
+            worker.deleteLater()
+        if thread is not None:
+            thread.deleteLater()
+        self._set_streaming(False)
 
     def _on_provider_changed(self):
         app_settings().setValue(
             "ai/activeProvider", self._provider.currentData())
+        self._refresh_context_ui()
 
     def _clear_conversation(self):
         if self._streaming:
@@ -1983,11 +2479,21 @@ class AIChatPane(QWidget):
         self._pending_system_reminders.clear()
         self._context_tokens = 0
         self._context_exact = False
+        self._current_tool_desc = ""
+        self._steer = SteerChannel()
+        self._active_turn_rewind: dict | None = None
+        self._quick_rewind: dict | None = None
+        self._last_turn_canceled = False
         self._last_proposal_at = 0.0
         self._scratchpad.reset()
         self._logger.reset()
         self._reply_text = ""
         self._pending.clear()
+        self._steer.clear()
+        self._active_turn_rewind = None
+        self._quick_rewind = None
         self._refresh_review_bar()
         self._refresh_history_bar()
+        self._refresh_context_ui()
+        self._refresh_action_buttons()
         self._transcript.clear()
