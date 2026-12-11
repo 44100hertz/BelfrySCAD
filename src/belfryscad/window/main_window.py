@@ -475,6 +475,10 @@ class FileTab(QWidget):
         # propose_new_script supplies one, and without this the tab it
         # created read as "Untitled" and its filename argument did nothing.
         self.suggested_name = None
+        # True only for unsaved scratch/draft tabs created by the AI's
+        # new_script tool; cleared if saved to disk. Lets cad.close_tab(id)
+        # clean up its own temporary tabs without ever closing user tabs.
+        self.ai_created = False
         # For an untitled tab, a path to resolve relative use/include/import
         # against as if the buffer were that file (an example copy, #883).
         # file_path wins once the tab is saved.
@@ -5184,6 +5188,7 @@ class MainWindow(QMainWindow):
                             render_and_wait=self._render_and_wait_threadsafe,
                             preview_scad=self._preview_scad_threadsafe,
                             check_geometry=self._check_geometry_threadsafe,
+                            close_tab=self._close_ai_tab_threadsafe,
                             live_tabs=self._live_tabs_threadsafe,
                             project_dirs=self._project_dirs_threadsafe,
                             profile_report=self._profile_report_threadsafe,
@@ -5406,6 +5411,7 @@ class MainWindow(QMainWindow):
                 text=tab.editor.toPlainText(),
                 active=(tab is current),
                 overrides=dict(getattr(tab, "customizer_overrides", None) or {}),
+                ai_created=bool(getattr(tab, "ai_created", False) and not tab.file_path),
             ))
         return tabs
 
@@ -5920,6 +5926,46 @@ class MainWindow(QMainWindow):
         except Exception as e:      # noqa: BLE001
             out.append(f"\nMerged for export: could not be checked ({e}).")
         return "\n".join(out)
+
+    def _close_ai_tab_threadsafe(self, chat_id: int) -> str:
+        """Close an unsaved AI-created scratch tab on the GUI thread. Refuses
+        user tabs and any tab that has been saved to disk."""
+        import threading
+        from PySide6.QtCore import QMetaObject
+        req = {"chat_id": int(chat_id), "done": threading.Event(), "result": ""}
+        self._ai_close_tab_request = req
+        QMetaObject.invokeMethod(self, "_service_ai_close_tab_request",
+                                 Qt.ConnectionType.QueuedConnection)
+        if not req["done"].wait(10):
+            return "Error: timed out closing tab."
+        return req["result"]
+
+    @Slot()
+    def _service_ai_close_tab_request(self):
+        req = getattr(self, "_ai_close_tab_request", None)
+        if not req:
+            return
+        try:
+            chat_id = req["chat_id"]
+            tab = self._tab_by_chat_id(chat_id)
+            if tab is None:
+                req["result"] = f"Error: no open script with id {chat_id}."
+                return
+            if not getattr(tab, "ai_created", False) or tab.file_path:
+                req["result"] = (
+                    f"Error: tab #{chat_id} ({tab.display_name()}) was not "
+                    "created as an unsaved AI scratch tab and cannot be closed."
+                )
+                return
+            idx = self._tabs.indexOf(tab)
+            name = tab.display_name()
+            if idx >= 0:
+                self._close_tab(idx, confirm=False)
+                req["result"] = f"Closed AI-created tab #{chat_id} ({name})."
+            else:
+                req["result"] = f"Error: tab #{chat_id} is no longer open."
+        finally:
+            req["done"].set()
 
     def _render_threadsafe(self, chat_id=None, profile: bool = False) -> bool:
         """The AI's render tool. Queues the render on the GUI thread and
@@ -6479,6 +6525,7 @@ class MainWindow(QMainWindow):
             tab = self._current_tab()
             if tab is not None:
                 tab.suggested_name = proposal.filename or None
+                tab.ai_created = True
                 tab.resolve_near = prev_near
                 tab.editor.setPlainText(proposal.new_content)
                 idx = self._tabs.indexOf(tab)

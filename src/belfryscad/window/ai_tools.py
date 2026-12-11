@@ -113,6 +113,7 @@ class TabSnapshot:
     text: str
     active: bool = False
     overrides: dict = field(default_factory=dict)
+    ai_created: bool = False
 
 
 @dataclass
@@ -578,6 +579,8 @@ class AIToolContext:
     # merged mesh a union -- so it is its own call rather than part of the
     # per-turn snapshot.
     check_geometry: Callable[[], str] | None = None
+    # Closes an unsaved scratch tab created by the AI (refuses user/saved tabs).
+    close_tab: Callable[[int], str] | None = None
     # The open scripts as they are now. open_tabs() prefers this over the
     # per-turn snapshot above, so a script the user edited mid-turn is read
     # as it stands rather than as it was when the turn began.
@@ -1105,6 +1108,22 @@ def active_tab(ctx: AIToolContext) -> TabSnapshot | None:
 
 def _find_tab(ctx: AIToolContext, id: int) -> TabSnapshot | None:
     return next((t for t in open_tabs(ctx) if t.id == id), None)
+
+
+def close_ai_tab(ctx: AIToolContext, id: int) -> str:
+    """Close an unsaved scratch tab that the AI created in this session.
+    Refuses to close user-opened tabs or any tab saved to disk."""
+    tab = _find_tab(ctx, int(id))
+    if tab is None:
+        return f"Error: no open script with id {id}."
+    if not tab.ai_created or tab.path is not None:
+        return (
+            f"Error: tab #{tab.id} ({tab.name}) was not created as an unsaved "
+            "AI scratch tab and cannot be closed by the AI."
+        )
+    if ctx.close_tab is None:
+        return "Error: closing tabs is not available in this session."
+    return ctx.close_tab(tab.id)
 
 
 def read_open_script(

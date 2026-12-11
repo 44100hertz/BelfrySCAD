@@ -29,7 +29,8 @@ from pathlib import Path
 
 from belfryscad.window.ai_tools import (
     TOOLS, AIToolContext, ToolImage,
-    active_tab, ask_user, bosl2_docs, check_geometry, debug_resume, debug_start,
+    active_tab, ask_user, bosl2_docs, check_geometry, close_ai_tab,
+    debug_resume, debug_start,
     debug_state, debug_stop, describe_geometry, evaluate_expression,
     list_library_files, list_parameters, list_project_files, open_tabs,
     propose_new_script, propose_parameter_change, propose_script_edit,
@@ -108,11 +109,12 @@ class _CadHandle:
     # -- reading & searching ------------------------------------------------
 
     def tabs(self) -> list[dict]:
-        """Open .scad tabs: [{id, name, path, modified, active, lines}]."""
+        """Open .scad tabs: [{id, name, path, modified, active, ai_created, lines}]."""
         return [
             {
                 "id": t.id, "name": t.name, "path": t.path,
                 "modified": t.modified, "active": t.active,
+                "ai_created": t.ai_created,
                 "lines": len(t.text.splitlines()),
             }
             for t in open_tabs(self._ctx)
@@ -189,6 +191,10 @@ class _CadHandle:
 
     def new_script(self, filename: str, content: str, summary: str) -> str:
         return propose_new_script(self._ctx, filename, content, summary)
+
+    def close_tab(self, id: int) -> str:
+        """Close an unsaved scratch tab created by the AI (refuses user/saved tabs)."""
+        return close_ai_tab(self._ctx, int(id))
 
     # -- render, geometry, evaluation & vision ------------------------------
 
@@ -429,7 +435,7 @@ Azimuth convention: 0°=+X right, 90°=+Y back, 180°=-X left, 270°=-Y front.
 
 You have a persistent Python scratchpad (`run_python`) with `math`, `numpy` (`np`), `json`, `re`, and a `cad` API:
 - Read/search: `cad.tabs()`, `cad.read(id=None, start_line=None, end_line=None)`, `cad.project_files()`, `cad.read_project(path, ...)`, `cad.lib_files()`, `cad.search_lib(pattern, path="")`, `cad.read_lib(path, ...)`, `cad.bosl2(name="", topic="", tutorial="")`, `cad.wiki(page="")`, `cad.params(id=None)`
-- Edit (all edits are proposals): `cad.replace(old_text, new_text, summary, id=None)`, `cad.edit(new_content, summary, id=None)`, `cad.set_params(changes, summary, id=None)`, `cad.new_script(filename, content, summary)`
+- Edit (all edits are proposals): `cad.replace(old_text, new_text, summary, id=None)`, `cad.edit(new_content, summary, id=None)`, `cad.set_params(changes, summary, id=None)`, `cad.new_script(filename, content, summary)`, `cad.close_tab(id)` (closes only unsaved tabs you created)
 - Render & inspect: `cad.render(id=None, profile=False, wait=15.0)` (returns `{{ok, error, console, geometry}}`), `cad.console()`, `cad.geometry()`, `cad.check()` (per-part + merged STL-export manifold/watertight check), `cad.eval(expr, id=None)`, `cad.profile()`, `cad.view(view="iso", azimuth=None, elevation=None, projection="orthographic", axes=True, edges=None)`, `cad.preview_scad(scad_source, views=["iso"], projection="orthographic", axes=True, edges=True, check=False, extra_files=None, id=None)` (renders scratch `.scad` + optional `extra_files` without editing open tabs; pass `views=[], check=True` to batch-probe fixes in Python)
 - Debug/tests/follow-up: `cad.debug(cmd, id=None, breakpoints=None)`, `cad.tests(action="list"|"read"|"run"|"gaps"|"add"|"edit"|"delete", ...)`, `cad.followup(prompt, when="render", delay_seconds=0)`
 
