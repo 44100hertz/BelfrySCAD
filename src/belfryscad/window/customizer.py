@@ -42,10 +42,9 @@ from belfryscad.qt_positions import parse_ast_string    # offsets as Python indi
 from dataclasses import dataclass, field
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox,
-    QCheckBox, QComboBox, QDoubleSpinBox, QFormLayout, QFrame,
+    QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
     QHBoxLayout, QInputDialog, QLabel, QLineEdit, QMenu, QMessageBox,
     QPushButton, QScrollArea, QSizePolicy, QSlider, QSpinBox, QStyle, QToolButton, QVBoxLayout, QWidget,
 )
@@ -549,6 +548,39 @@ def _build_constraint(kind: str, **opts) -> str:
 # Per-parameter widgets
 # ---------------------------------------------------------------------------
 
+class _WrapLabel(QLabel):
+    """QLabel that wraps to its actual width without clipping or leaving
+    blank vertical space inside a QScrollArea."""
+
+    def __init__(self, text: str, parent=None):
+        super().__init__(text, parent)
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        sp = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        sp.setHeightForWidth(True)
+        self.setSizePolicy(sp)
+
+    def hasHeightForWidth(self) -> bool:
+        return True
+
+    def sizeHint(self) -> QSize:
+        w = self.width()
+        if w > 0:
+            return QSize(0, self.heightForWidth(w))
+        return super().sizeHint()
+
+    def minimumSizeHint(self) -> QSize:
+        w = self.width()
+        if w > 0:
+            return QSize(0, self.heightForWidth(w))
+        return QSize(0, super().minimumSizeHint().height())
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        if ev.oldSize().width() != ev.size().width():
+            self.updateGeometry()
+
+
 class _BoolWidget(QWidget):
     value_changed = Signal(object)
 
@@ -674,11 +706,12 @@ class _NumberWidget(QWidget):
             self._spin.setDecimals(max(1, dec))
             self._spin.setSingleStep(step)
             self._spin.setValue(float(value))
+        self._spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._spin.setMinimumWidth(0)
         self._spin.editingFinished.connect(
             lambda: self.value_changed.emit(self._spin.value())
         )
         lay.addWidget(self._spin)
-        lay.addStretch()
 
     def set_value(self, v):
         self._spin.blockSignals(True)
@@ -702,9 +735,13 @@ class _ComboWidget(QWidget):
             if v == cur_s:
                 self._combo.setCurrentIndex(i)
                 break
+        self._combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self._combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._combo.setMinimumContentsLength(6)
         self._combo.currentIndexChanged.connect(self._on_changed)
         lay.addWidget(self._combo)
-        lay.addStretch()
 
     def _on_changed(self, idx: int):
         if idx < 0:
@@ -775,12 +812,13 @@ class _FontWidget(QWidget):
         super().__init__(parent)
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(4)
         self._edit = QLineEdit(str(value))
         if maxlen > 0:
             self._edit.setMaxLength(maxlen)
         self._edit.editingFinished.connect(
             lambda: self.value_changed.emit(self._edit.text()))
-        lay.addWidget(self._edit)
+        lay.addWidget(self._edit, 1)
         btn = QPushButton("Choose…")
         btn.clicked.connect(self._choose)
         lay.addWidget(btn)
@@ -828,11 +866,12 @@ class _VectorWidget(QWidget):
             else:
                 spin.setSingleStep(0.1 if isinstance(v, float) else 1.0)
             spin.setValue(float(v))
-            spin.setMaximumWidth(75)
+            spin.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            spin.setMinimumWidth(0)
             spin.editingFinished.connect(
                 lambda idx=i, s=spin: self._on_elem(idx, s.value())
             )
-            lay.addWidget(spin)
+            lay.addWidget(spin, 1)
             self._spins.append(spin)
 
     def _on_elem(self, idx: int, v: float):
@@ -960,6 +999,7 @@ class CustomizerPane(QWidget):
         # OpenSCAD; tabs hid their names behind arrows in a narrow pane (#1110).
         self._sections = QScrollArea()
         self._sections.setWidgetResizable(True)
+        self._sections.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._sections.setFrameShape(QFrame.Shape.NoFrame)
         self._collapsed: set[str] = set()
         self._last_section = 'Parameters'
@@ -1117,26 +1157,26 @@ class CustomizerPane(QWidget):
             if len(tabs) > 1:       # one group needs no header
                 column.addWidget(self._section_header(tab_name, container))
                 container.setVisible(tab_name not in self._collapsed)
-            form = QFormLayout(container)
-            form.setContentsMargins(8, 8, 8, 8)
+            form = QVBoxLayout(container)
+            form.setContentsMargins(8, 6, 8, 8)
             form.setSpacing(8)
-            form.setLabelAlignment(
-                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            )
-            form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
 
             for p in params:
                 w = self._make_widget(p)
                 if w is None:
                     continue
                 self._widgets.setdefault(p.name, []).append(w)
-                lbl = QLabel(p.description)
-                lbl.setWordWrap(True)
+                lbl = _WrapLabel(p.description)
                 lbl.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
                 lbl.customContextMenuRequested.connect(
                     lambda pos, lbl=lbl, name=p.name: self._on_param_context_menu(lbl, name, pos)
                 )
-                form.addRow(lbl, w)
+                row = QVBoxLayout()
+                row.setContentsMargins(0, 0, 0, 0)
+                row.setSpacing(2)
+                row.addWidget(lbl)
+                row.addWidget(w)
+                form.addLayout(row)
 
             column.addWidget(container)
         column.addStretch(1)
