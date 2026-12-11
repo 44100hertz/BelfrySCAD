@@ -5188,6 +5188,7 @@ class MainWindow(QMainWindow):
                             render_and_wait=self._render_and_wait_threadsafe,
                             preview_scad=self._preview_scad_threadsafe,
                             check_geometry=self._check_geometry_threadsafe,
+                            get_mesh=self._get_mesh_threadsafe,
                             close_tab=self._close_ai_tab_threadsafe,
                             live_tabs=self._live_tabs_threadsafe,
                             project_dirs=self._project_dirs_threadsafe,
@@ -5433,6 +5434,7 @@ class MainWindow(QMainWindow):
         return out
 
     def _live_state_threadsafe(self, want_check: bool = False,
+                               want_mesh: bool = False,
                                want_tabs: bool = False,
                                want_profile: bool = False,
                                want_overlays_near: str | None = None,
@@ -5445,7 +5447,8 @@ class MainWindow(QMainWindow):
         import threading
         from PySide6.QtCore import QMetaObject
         self._ai_state_request = {"done": threading.Event(), "result": None,
-                                  "check": want_check, "tabs": want_tabs,
+                                  "check": want_check, "mesh": want_mesh,
+                                  "tabs": want_tabs,
                                   "profile": want_profile,
                                   "overlays_near": want_overlays_near}
         QMetaObject.invokeMethod(self, "_service_ai_state_request",
@@ -5466,6 +5469,8 @@ class MainWindow(QMainWindow):
                    "render_error": getattr(self, "_last_render_error", "")}
             if req.get("check"):
                 res["check"] = self._geometry_check()
+            if req.get("mesh"):
+                res["mesh"] = self._extract_mesh_parts()
             if req.get("tabs"):
                 res["tabs"] = self._tab_snapshots()
                 res["project_dirs"] = self._project_dirs()
@@ -5848,6 +5853,33 @@ class MainWindow(QMainWindow):
             return
         getattr(self, handler)()
 
+    def _get_mesh_threadsafe(self) -> list[dict]:
+        return self._live_state_threadsafe(want_mesh=True, timeout=30).get("mesh") or []
+
+    def _extract_mesh_parts(self, bodies=None) -> list[dict]:
+        """Return copied (verts, tris) numpy arrays for each non-empty body."""
+        if bodies is None:
+            bodies = getattr(self, "_bodies", None)
+        if not bodies:
+            return []
+        import numpy as np
+        parts: list[dict] = []
+        for b in bodies:
+            body = getattr(b, "body", None)
+            if body is None or body.is_empty():
+                continue
+            try:
+                v, t = exporters.body_mesh_arrays(b)
+            except Exception:      # noqa: BLE001
+                continue
+            parts.append({
+                "verts": np.array(v, dtype=np.float32, copy=True),
+                "tris": np.array(t, dtype=np.uint32, copy=True),
+                "role": getattr(b, "role", ""),
+                "flat": bool(getattr(b, "flat_preview", False)),
+            })
+        return parts
+
     def _check_geometry_threadsafe(self) -> str:
         """The AI's check_geometry tool. A generous timeout: this is a full
         topology pass plus the export union, and a Menger sponge is 400,000
@@ -6119,6 +6151,7 @@ class MainWindow(QMainWindow):
             "console": console_text,
             "geometry": res.get("geometry", ""),
             "check": res.get("check", ""),
+            "mesh": res.get("mesh", []),
             "images": res.get("images", []),
         }
 
@@ -6148,28 +6181,35 @@ class MainWindow(QMainWindow):
         bodies = req["bodies"]
         ov = req.get("overrides") or {}
         want_check = bool(ov.get("check"))
+        want_mesh = bool(ov.get("mesh"))
         want_views = req.get("views")
         if want_views is None:
             want_views = ["iso"]
         if not want_views:
-            # Geometry/check-only CSG probe: skip GPU upload, framebuffer grabs, and restore.
+            # Geometry/check/mesh-only CSG probe: skip GPU upload, framebuffer grabs, and restore.
             try:
                 geom = self._geometry_summary(bodies)
                 chk = self._geometry_check(bodies) if want_check else ""
-                req["result"] = {"error": "", "geometry": geom, "check": chk, "images": []}
+                msh = self._extract_mesh_parts(bodies) if want_mesh else []
+                req["result"] = {"error": "", "geometry": geom, "check": chk,
+                                 "mesh": msh, "images": []}
             except Exception as e:      # noqa: BLE001
-                req["result"] = {"error": str(e), "geometry": "", "check": "", "images": []}
+                req["result"] = {"error": str(e), "geometry": "", "check": "",
+                                 "mesh": [], "images": []}
             finally:
                 req["done"].set()
             return
         images: list[tuple[str, str]] = []
         geom = ""
         chk = ""
+        msh = []
         err = ""
         try:
             geom = self._geometry_summary(bodies)
             if want_check:
                 chk = self._geometry_check(bodies)
+            if want_mesh:
+                msh = self._extract_mesh_parts(bodies)
             self._viewport.load_geometry(bodies)
             mins, maxs = [], []
             for b in bodies:
@@ -6232,7 +6272,8 @@ class MainWindow(QMainWindow):
                 self._viewport.update()
             except Exception:      # noqa: BLE001
                 pass
-            req["result"] = {"error": err, "geometry": geom, "check": chk, "images": images}
+            req["result"] = {"error": err, "geometry": geom, "check": chk,
+                             "mesh": msh, "images": images}
             req["done"].set()
 
     @Slot()

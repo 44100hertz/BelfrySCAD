@@ -501,3 +501,33 @@ def test_close_tab_only_closes_unsaved_ai_created_tabs(tmp_path):
     assert "Error" in r2.text
     assert "Closed #3" in r3.text
     assert closed == [3]
+
+
+def test_cad_mesh_and_preview_mesh(tmp_path):
+    from belfryscad.window.ai_sandbox import PythonScratchpad
+    from belfryscad.window.ai_tools import AIToolContext, TabSnapshot
+
+    fake_parts = [{"verts": [[0, 0, 0], [1, 0, 0], [0, 1, 0]], "tris": [[0, 1, 2]], "role": "", "flat": False}]
+    ctx = AIToolContext(
+        library_dir=tmp_path,
+        open_tabs=[TabSnapshot(id=1, name="a.scad", path=None, modified=False, text="", active=True)],
+        get_mesh=lambda: fake_parts,
+        preview_scad=lambda src, views, ov, ef, np_, c: {
+            "ok": True, "error": "", "console": "", "geometry": "", "images": [],
+            "mesh": fake_parts if ov.get("mesh") else [],
+        },
+    )
+    sp = PythonScratchpad()
+    r1 = sp.run("m = cad.mesh(); print(len(m), len(m[0]['tris']))", ctx)
+    assert r1.text.strip() == "1 1"
+    r2 = sp.run("r = cad.preview_scad('cube(1);', views=[], mesh=True); print(len(r['mesh']))", ctx)
+    assert r2.text.strip() == "1"
+
+    # Render error guard refuses stale mesh.
+    ctx_err = AIToolContext(
+        library_dir=tmp_path,
+        render_error="Parse error: unexpected EOF",
+        get_mesh=lambda: fake_parts,
+    )
+    r3 = sp.run("cad.mesh()", ctx_err)
+    assert "Error: the last render failed" in r3.text
