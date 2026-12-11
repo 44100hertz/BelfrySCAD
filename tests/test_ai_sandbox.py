@@ -474,3 +474,30 @@ def test_preview_scad_forwards_check_flag(tmp_path):
     assert seen["views"] == []
     assert seen["ov"]["check"] is True
     assert "0 unsound" in res.text
+
+
+def test_close_tab_only_closes_unsaved_ai_created_tabs(tmp_path):
+    from belfryscad.window.ai_sandbox import PythonScratchpad
+    from belfryscad.window.ai_tools import AIToolContext, TabSnapshot
+
+    closed = []
+    ctx = AIToolContext(
+        library_dir=tmp_path,
+        open_tabs=[
+            TabSnapshot(id=1, name="user.scad", path=str(tmp_path / "user.scad"),
+                        modified=False, text="", active=True, ai_created=False),
+            TabSnapshot(id=2, name="saved_ai.scad", path=str(tmp_path / "saved_ai.scad"),
+                        modified=False, text="", active=False, ai_created=True),
+            TabSnapshot(id=3, name="probe.scad", path=None,
+                        modified=True, text="", active=False, ai_created=True),
+        ],
+        close_tab=lambda tid: (closed.append(tid) or f"Closed #{tid}"),
+    )
+    sp = PythonScratchpad()
+    r1 = sp.run("cad.close_tab(1)", ctx)
+    r2 = sp.run("cad.close_tab(2)", ctx)
+    r3 = sp.run("cad.close_tab(3)", ctx)
+    assert "Error" in r1.text
+    assert "Error" in r2.text
+    assert "Closed #3" in r3.text
+    assert closed == [3]

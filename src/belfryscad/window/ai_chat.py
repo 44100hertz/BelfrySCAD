@@ -21,7 +21,8 @@ from belfryscad.settings import app_settings
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QTextCursor
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QHBoxLayout, QLabel,
-    QPlainTextEdit, QPushButton, QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QSizePolicy, QTabWidget, QTextBrowser,
+    QVBoxLayout, QWidget,
 )
 
 from belfryscad.window.ai_providers import (
@@ -1258,7 +1259,8 @@ class AIChatPane(QWidget):
         q_row.setContentsMargins(0, 0, 0, 0)
         q_row.setSpacing(6)
         self._queue_label = QLabel()
-        self._queue_label.setWordWrap(True)
+        self._queue_label.setSizePolicy(
+            QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         q_row.addWidget(self._queue_label, 1)
         cancel_q = QPushButton("✕")
         cancel_q.setFlat(True)
@@ -1295,9 +1297,17 @@ class AIChatPane(QWidget):
         btn_col.setSpacing(4)
         self._send_btn = QPushButton("Send")
         self._send_btn.clicked.connect(self._on_send)
-        btn_col.addWidget(self._send_btn)
         self._stop_btn = QPushButton("Stop")
         self._stop_btn.clicked.connect(self._on_stop_clicked)
+        # Keep a steady width across Send / Queue / Steer / Steering… and Stop / Rewind
+        # so state transitions don't shift the input box horizontally.
+        min_w = max(
+            self._send_btn.fontMetrics().horizontalAdvance("Steering…") + 24,
+            self._stop_btn.fontMetrics().horizontalAdvance("Rewind") + 24,
+        )
+        self._send_btn.setMinimumWidth(min_w)
+        self._stop_btn.setMinimumWidth(min_w)
+        btn_col.addWidget(self._send_btn)
         btn_col.addWidget(self._stop_btn)
         bottom.addLayout(btn_col)
         layout.addLayout(bottom)
@@ -1343,16 +1353,20 @@ class AIChatPane(QWidget):
             parts.append(self._reply_text)
         bar = self._transcript.verticalScrollBar()
         follow, parked = self._at_end(), bar.value()
-        self._transcript.setMarkdown("\n\n".join(parts))
-        self._inline_open = bool(self._reply_text)
-        if follow:
-            self._scroll_to_end()
-        else:
-            # setMarkdown rebuilds the document and resets the scrollbar to
-            # 0. Entries are only ever appended, so earlier content keeps
-            # its position and the old offset still points at whatever the
-            # user was reading.
-            bar.setValue(parked)
+        self._transcript.setUpdatesEnabled(False)
+        try:
+            self._transcript.setMarkdown("\n\n".join(parts))
+            self._inline_open = bool(self._reply_text)
+            if follow:
+                self._scroll_to_end()
+            else:
+                # setMarkdown rebuilds the document and resets the scrollbar to
+                # 0. Entries are only ever appended, so earlier content keeps
+                # its position and the old offset still points at whatever the
+                # user was reading.
+                bar.setValue(parked)
+        finally:
+            self._transcript.setUpdatesEnabled(True)
 
     def _at_end(self) -> bool:
         """Whether the transcript is scrolled to the bottom. A couple of
@@ -1493,6 +1507,9 @@ class AIChatPane(QWidget):
 
     @Slot(str)
     def _on_steer_consumed(self, shown: str):
+        if self._reply_text:
+            text, self._reply_text = self._reply_text, ""
+            self._entries.append(("assistant", text))
         self._say(shown, kind="user")
         self._scroll_to_end()
         self._refresh_action_buttons()
@@ -1888,8 +1905,9 @@ class AIChatPane(QWidget):
 
     @Slot(str)
     def _on_reasoning_delta(self, _text: str):
-        if self._awaiting_first_token:
-            self._tick_status()
+        # _status_timer already refreshes the elapsed readout once per second;
+        # updating the QLabel on every reasoning token (~200/s) causes flicker.
+        pass
 
     def _current_system_prompt(self) -> str:
         s = app_settings()
