@@ -1538,10 +1538,7 @@ def view_viewport(ctx: AIToolContext, view: str = "current",
     if state.get("render_error") and not state.get("rendering"):
         return _render_failed(state["render_error"])
 
-    if view == "current" and plain:
-        if not ctx.viewport_png:
-            return ("Error: no rendered view is available. Ask the user to "
-                    "render the model first (Design > Render).")
+    if view == "current" and plain and ctx.viewport_png:
         return ToolImage(
             data_b64=base64.b64encode(ctx.viewport_png).decode("ascii"),
             mime="image/png",
