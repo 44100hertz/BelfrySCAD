@@ -89,6 +89,20 @@ def fold_arrow_color() -> str:
     return "#B0B0B0" if is_dark() else "#606060"
 
 
+def diff_gutter_colors() -> tuple[str, str, str]:
+    """(added, modified, deleted) indicator colours for the editor gutter."""
+    if is_dark():
+        return ("#58A65C", "#D29922", "#E06C75")
+    return ("#2EA043", "#BF8700", "#CF222E")
+
+
+def diff_line_tint_rgba() -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """(added, modified) RGBA background tints for inline diff highlights."""
+    if is_dark():
+        return ((46, 160, 67, 48), (210, 153, 34, 42))
+    return ((46, 160, 67, 38), (191, 135, 0, 32))
+
+
 def execution_line_color() -> str:
     """Background of the debugger's "paused here" line in the editor.
 

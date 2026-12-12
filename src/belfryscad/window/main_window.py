@@ -37,6 +37,7 @@ from belfryscad.window.debugger import (DEBUG_SHORTCUTS, DebuggerPane, DebugSess
 from belfryscad.window.animate import AnimatePane
 from belfryscad.window.customizer import CustomizerPane
 from belfryscad.window.ai_chat import AIChatPane
+from belfryscad.window.ai_preview import AIPreviewBar, AIPreviewState
 from belfryscad.window.testing import TestingPane
 from belfryscad.window.docs_pane import DocsPane
 from belfryscad.window.about import open_documentation, open_issue_tracker, show_about_dialog
@@ -479,6 +480,10 @@ class FileTab(QWidget):
         # new_script tool; cleared if saved to disk. Lets cad.close_tab(id)
         # clean up its own temporary tabs without ever closing user tabs.
         self.ai_created = False
+        # Set when this tab is an AI preview tab (diffed against a linked
+        # vanilla tab/file, with a bottom Keep/Discard/revision bar).
+        self.ai_preview: AIPreviewState | None = None
+        self._ai_preview_bar: AIPreviewBar | None = None
         # For an untitled tab, a path to resolve relative use/include/import
         # against as if the buffer were that file (an example copy, #883).
         # file_path wins once the tab is saved.
@@ -548,6 +553,10 @@ class FileTab(QWidget):
         QPlainTextEdit.setReadOnly(new, self.editor.isReadOnly())
         new._breakpoint_marks.set_lines(sorted(self.editor.breakpoint_lines()))
         new._bookmarks.set_lines(self.editor.bookmark_lines())
+        if self.editor._diff_baseline is not None:
+            new._diff_baseline = self.editor._diff_baseline
+            new._diff_tint_lines = self.editor._diff_tint_lines
+            new._recompute_diff()
         self.views.append(new)
         self._watch_view(new)
         # Room for a few lines and a readable width in every split (#506).
@@ -607,7 +616,27 @@ class FileTab(QWidget):
             parent.insertWidget(parent.indexOf(old), new)
             parent.setSizes(sizes)
 
+    def is_ai_preview(self) -> bool:
+        return self.ai_preview is not None
+
+    def attach_ai_preview_bar(self, bar: AIPreviewBar) -> None:
+        if self._ai_preview_bar is not None:
+            self._layout.removeWidget(self._ai_preview_bar)
+            self._ai_preview_bar.deleteLater()
+        self._ai_preview_bar = bar
+        self._layout.addWidget(bar)
+
+    def detach_ai_preview_bar(self) -> None:
+        if self._ai_preview_bar is not None:
+            self._layout.removeWidget(self._ai_preview_bar)
+            self._ai_preview_bar.deleteLater()
+            self._ai_preview_bar = None
+        self.ai_preview = None
+
     def display_name(self):
+        if self.ai_preview is not None:
+            base = self.suggested_name or self.ai_preview.target_name or "Untitled"
+            return f"[AI] {base}"
         if self.file_path:
             import os
             name = os.path.basename(self.file_path)
@@ -638,6 +667,8 @@ class FileTab(QWidget):
         toPlainText(), which would copy the whole document every time a
         tab label is refreshed.
         """
+        if self.ai_preview is not None:
+            return False
         if self.is_modified:
             return True
         return not self.file_path and not self.editor.document().isEmpty()
@@ -669,6 +700,9 @@ class FileTab(QWidget):
         never saved has no path to show, and says so rather than showing
         nothing at all.
         """
+        if self.ai_preview is not None:
+            target = self.ai_preview.target_path or self.ai_preview.target_name or "new script"
+            return f"AI Preview for {target}"
         if self.file_path:
             return str(self.file_path)
         return f"{self.suggested_name or 'Untitled'} — not saved yet"
@@ -1263,6 +1297,12 @@ class _DetachedTabBar(QWidget):
     def addTab(self, widget: QWidget, label: str) -> int:
         stack_index = self._stack.addWidget(widget)
         bar_index = self.tab_bar.addTab(label)
+        assert stack_index == bar_index, "tab_bar and stack indices diverged"
+        return bar_index
+
+    def insertTab(self, index: int, widget: QWidget, label: str) -> int:
+        stack_index = self._stack.insertWidget(index, widget)
+        bar_index = self.tab_bar.insertTab(index, label)
         assert stack_index == bar_index, "tab_bar and stack indices diverged"
         return bar_index
 
@@ -2688,7 +2728,7 @@ class MainWindow(QMainWindow):
         False if the caller should abort (user cancelled, or save
         failed). Shared by _close_tab and closeEvent, the two places that
         need to prompt before discarding a modified tab."""
-        if not tab.is_modified or self.skip_unsaved_prompts:
+        if tab.is_ai_preview() or not tab.is_modified or self.skip_unsaved_prompts:
             return True
         reply = QMessageBox.question(
             self, "Unsaved Changes",
@@ -2958,6 +2998,11 @@ class MainWindow(QMainWindow):
                 get_document_manager().broadcast_change(tab.file_path, current, tab.editor)
         if tab is self._current_tab():
             self._customizer_pane.set_source(current)
+        if not tab.is_ai_preview():
+            self._sync_ai_previews_for_target(tab, current)
+        elif tab._ai_preview_bar is not None and tab.ai_preview is not None:
+            baseline = tab.editor._diff_baseline or ""
+            tab._ai_preview_bar.sync(tab.ai_preview, has_code_changes=(current != baseline))
 
     def _on_customizer_source_changed(self, new_source: str):
         tab = self._current_tab()
@@ -3019,6 +3064,7 @@ class MainWindow(QMainWindow):
         tab._last_cursor = 0
         tab._suppress_text_undo = False
         tab.editor.setPlainText(text)
+        tab.editor.set_diff_baseline(text, tint_lines=False)
         tab.is_modified = False
         tab.editor._last_revision = tab.editor.document().revision()
         tab.editor.document().contentsChanged.connect(
@@ -3461,6 +3507,7 @@ class MainWindow(QMainWindow):
 
         tab.is_modified = False
         tab._disk_text = text
+        tab.editor.set_diff_baseline(text, tint_lines=False)
         idx = self._tabs.indexOf(tab)
         if idx >= 0:
             self._sync_tab_label(idx, tab)
@@ -3650,6 +3697,7 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save Error", str(e))
             return False
         tab._disk_text = text
+        tab.editor.set_diff_baseline(text, tint_lines=False)
         old_path = tab.file_path
         tab.file_path = path
         tab.is_modified = False
@@ -4143,32 +4191,63 @@ class MainWindow(QMainWindow):
     ) -> tuple[dict[str, str], dict[str, "FileTab"]]:
         """Collect unsaved/draft sibling tabs as relative `.scad` overlays so
         `include`/`use` resolves against live in-memory buffers without
-        requiring a disk save. Only active when Design → Use Unsaved Buffers
-        for include/use is enabled."""
-        if not getattr(self, "_live_unsaved_deps", False):
+        requiring a disk save.
+
+        Vanilla tabs never see AI preview tabs (keeping the vanilla model
+        isolated). AI preview tabs always see sibling AI preview tabs (even
+        when Design → Use Unsaved Buffers for include/use is off), with AI
+        preview tabs taking precedence over vanilla tabs for the same file.
+        """
+        is_ai_render = bool(exclude_tab is not None and exclude_tab.is_ai_preview())
+        live_deps = bool(getattr(self, "_live_unsaved_deps", False))
+        if not is_ai_render and not live_deps:
             return {}, {}
         from belfryscad.window.ai_tools import collect_unsaved_overlays
 
-        descriptors = []
+        normal_descs = []
+        ai_descs = []
         by_id: dict[int, FileTab] = {}
         for i in range(self._tabs.count()):
             t = self._tabs.widget(i)
             if not isinstance(t, FileTab):
                 continue
             by_id[t.chat_id] = t
-            descriptors.append((
-                t.chat_id,
-                t.file_path,
-                t.suggested_name,
-                t.resolve_near,
-                bool(t.editor.document().isModified()),
-                t.editor.toPlainText(),
+            if t.is_ai_preview():
+                if not is_ai_render:
+                    continue
+                target_path = t.ai_preview.target_path or t.resolve_near
+                ai_descs.append((
+                    t.chat_id,
+                    target_path,
+                    t.suggested_name or (os.path.basename(target_path) if target_path else None),
+                    target_path,
+                    True,
+                    t.editor.toPlainText(),
+                ))
+            elif live_deps:
+                normal_descs.append((
+                    t.chat_id,
+                    t.file_path,
+                    t.suggested_name,
+                    t.resolve_near,
+                    bool(t.is_modified or t.editor.document().isModified()),
+                    t.editor.toPlainText(),
+                ))
+
+        raw: dict[str, tuple[str, int]] = {}
+        if normal_descs:
+            raw.update(collect_unsaved_overlays(
+                normal_descs,
+                near_path=near_path,
+                exclude_tab_id=exclude_tab.chat_id if exclude_tab is not None else None,
             ))
-        raw = collect_unsaved_overlays(
-            descriptors,
-            near_path=near_path,
-            exclude_tab_id=exclude_tab.chat_id if exclude_tab is not None else None,
-        )
+        if ai_descs:
+            # AI preview overlays win over vanilla unsaved buffers for the same path.
+            raw.update(collect_unsaved_overlays(
+                ai_descs,
+                near_path=near_path,
+                exclude_tab_id=exclude_tab.chat_id if exclude_tab is not None else None,
+            ))
         extra_files = {rel: text for rel, (text, _tid) in raw.items()}
         overlay_tabs = {rel: by_id[tid] for rel, (_text, tid) in raw.items() if tid in by_id}
         return extra_files, overlay_tabs
@@ -7188,6 +7267,7 @@ class MainWindow(QMainWindow):
             self._apply_stereo()
         if hasattr(self, "_ai_chat_pane"):
             self._ai_chat_pane.sync_from_preferences()
+        self._sync_external_mcp_server()
 
     @staticmethod
     def _apply_preferences_to_tab(tab, font: QFont, indent: int, show_guide: bool,
@@ -7364,6 +7444,7 @@ class MainWindow(QMainWindow):
             self._ai_chat_pane.cancel_turn()
         except Exception:      # noqa: BLE001 -- never block a quit
             pass
+        self._stop_external_mcp_server()
         self._docs_pane.shutdown()
         if self._render_cancel is not None:
             self._render_cancel.set()
@@ -8275,3 +8356,473 @@ class MainWindow(QMainWindow):
 
     def show_clicked_coords(self, x, y, z):
         self._coord_label.setText(f"x: {x:.3f}  y: {y:.3f}  z: {z:.3f}")
+
+    # ------------------------------------------------------------------
+    # AI preview tabs (Keep / Discard / Revision stepper)
+    # ------------------------------------------------------------------
+
+    def _tab_by_chat_id(self, tab_id: int | None) -> FileTab | None:
+        if tab_id is None:
+            return None
+        for i in range(self._tabs.count()):
+            t = self._tabs.widget(i)
+            if isinstance(t, FileTab) and t.chat_id == tab_id:
+                return t
+        return None
+
+    def _find_ai_preview_tab(
+        self,
+        *,
+        target_tab_id: int | None = None,
+        target_path: str | None = None,
+        filename: str | None = None,
+    ) -> FileTab | None:
+        resolved_target = str(Path(target_path).resolve()) if target_path else None
+        for i in range(self._tabs.count()):
+            t = self._tabs.widget(i)
+            if not isinstance(t, FileTab) or not t.is_ai_preview():
+                continue
+            st = t.ai_preview
+            if target_tab_id is not None and st.target_tab_id == target_tab_id:
+                return t
+            if resolved_target and st.target_path:
+                try:
+                    if str(Path(st.target_path).resolve()) == resolved_target:
+                        return t
+                except OSError:
+                    if st.target_path == target_path:
+                        return t
+            if (target_tab_id is None and not resolved_target and filename
+                    and st.target_tab_id is None and not st.target_path
+                    and (t.suggested_name == filename or st.target_name == filename)):
+                return t
+        return None
+
+    def _sync_ai_previews_for_target(self, target_tab: FileTab, target_text: str):
+        """Keep any AI preview tab linked to `target_tab` diffing against its
+        latest text, so manual edits on the vanilla tab stay visible."""
+        for i in range(self._tabs.count()):
+            t = self._tabs.widget(i)
+            if not isinstance(t, FileTab) or not t.is_ai_preview():
+                continue
+            if t.ai_preview.target_tab_id == target_tab.chat_id:
+                t.editor.set_diff_baseline(target_text, tint_lines=True)
+                if t._ai_preview_bar is not None:
+                    t._ai_preview_bar.sync(
+                        t.ai_preview,
+                        has_code_changes=(t.editor.toPlainText() != target_text),
+                    )
+
+    def push_ai_preview_tab(
+        self,
+        content: str,
+        *,
+        target_tab_id: int | None = None,
+        target_path: str | None = None,
+        filename: str | None = None,
+        summary: str = "",
+        render: bool = False,
+        focus: bool = True,
+    ) -> FileTab:
+        """Create or update an AI preview tab without touching disk or the
+        vanilla tab. Returns the AI preview FileTab."""
+        target_tab = self._tab_by_chat_id(target_tab_id)
+        if target_tab is not None and target_tab.is_ai_preview():
+            # If the caller pointed at an existing AI preview tab, resolve
+            # through to its underlying vanilla target.
+            st = target_tab.ai_preview
+            target_tab_id = st.target_tab_id
+            target_path = target_path or st.target_path
+            target_tab = self._tab_by_chat_id(target_tab_id)
+
+        if target_tab is None and target_path:
+            resolved = str(Path(target_path).resolve())
+            for i in range(self._tabs.count()):
+                t = self._tabs.widget(i)
+                if (isinstance(t, FileTab) and not t.is_ai_preview()
+                        and t.file_path and str(Path(t.file_path).resolve()) == resolved):
+                    target_tab = t
+                    target_tab_id = t.chat_id
+                    break
+
+        if target_tab is not None:
+            target_path = target_path or target_tab.file_path or target_tab.resolve_near
+            target_name = (
+                os.path.basename(target_tab.file_path) if target_tab.file_path
+                else (target_tab.suggested_name or "Untitled")
+            )
+            baseline = target_tab.editor.toPlainText()
+        elif target_path:
+            target_name = os.path.basename(target_path)
+            try:
+                with open(target_path, "r", encoding="utf-8") as f:
+                    baseline = f.read()
+            except OSError:
+                baseline = ""
+        else:
+            target_name = filename or "draft.scad"
+            baseline = ""
+
+        tab = self._find_ai_preview_tab(
+            target_tab_id=target_tab_id,
+            target_path=target_path,
+            filename=target_name,
+        )
+        if tab is not None:
+            st = tab.ai_preview
+            st.push(content, summary=summary)
+            tab._suppress_text_undo = True
+            _replace_text_keeping_scroll(tab.editor, content)
+            tab._suppress_text_undo = False
+            tab._last_text = content
+            tab._last_cursor = _cursor_position(tab.editor)
+            tab.editor.set_diff_baseline(baseline, tint_lines=True)
+            if tab._ai_preview_bar is not None:
+                tab._ai_preview_bar.sync(st, has_code_changes=(content != baseline))
+            idx = self._tabs.indexOf(tab)
+            if idx >= 0:
+                self._sync_tab_label(idx, tab)
+                if focus:
+                    self._tabs.setCurrentIndex(idx)
+            if render:
+                self._render(tab)
+            return tab
+
+        tab = FileTab()
+        self._adopt_undo_stack(tab)
+        st = AIPreviewState(
+            target_tab_id=target_tab_id,
+            target_path=target_path,
+            target_name=target_name,
+        )
+        st.push(content, summary=summary)
+        tab.ai_preview = st
+        tab.ai_created = True
+        tab.suggested_name = target_name
+        tab.resolve_near = target_path
+        tab._last_text = content
+        tab._last_cursor = 0
+        tab._suppress_text_undo = False
+        tab.editor.setPlainText(content)
+        tab.editor.set_diff_baseline(baseline, tint_lines=True)
+        tab.is_modified = False
+        tab.editor._last_revision = tab.editor.document().revision()
+        tab.editor.document().contentsChanged.connect(
+            lambda t=tab: self._on_editor_changed(t)
+        )
+        self._wire_editor(tab, tab.editor)
+        self._apply_preferences_to_tab(
+            tab,
+            QFont(load_preference("editor/fontFamily"), load_preference("editor/fontSize", int)),
+            load_preference("editor/indentSize", int),
+            load_preference("editor/showColumnGuide", bool),
+            parse_guide_columns(load_preference("editor/columnGuide")),
+        )
+        self._apply_word_wrap_to_tab(tab)
+
+        bar = AIPreviewBar(tab)
+        bar.keep_requested.connect(lambda t=tab: self._keep_ai_preview(t))
+        bar.discard_requested.connect(lambda t=tab: self._discard_ai_preview(t))
+        bar.prev_revision_requested.connect(lambda t=tab: self._step_ai_preview_revision(t, -1))
+        bar.next_revision_requested.connect(lambda t=tab: self._step_ai_preview_revision(t, 1))
+        bar.sync(st, has_code_changes=(content != baseline))
+        tab.attach_ai_preview_bar(bar)
+
+        insert_at = (
+            self._tabs.indexOf(target_tab) + 1
+            if target_tab is not None and self._tabs.indexOf(target_tab) >= 0
+            else self._tabs.count()
+        )
+        idx = self._tabs.insertTab(insert_at, tab, tab.tab_label())
+        self._tabs.setTabToolTip(idx, tab.tooltip_text())
+        if focus:
+            self._tabs.setCurrentIndex(idx)
+        if render:
+            self._render(tab)
+        return tab
+
+    def _step_ai_preview_revision(self, tab: FileTab, delta: int):
+        if not tab.is_ai_preview():
+            return
+        st = tab.ai_preview
+        rev = st.step_prev() if delta < 0 else st.step_next()
+        if rev is None:
+            return
+        tab._suppress_text_undo = True
+        _replace_text_keeping_scroll(tab.editor, rev.text)
+        tab._suppress_text_undo = False
+        tab._last_text = rev.text
+        tab._last_cursor = _cursor_position(tab.editor)
+        baseline = tab.editor._diff_baseline or ""
+        tab.editor._recompute_diff()
+        if tab._ai_preview_bar is not None:
+            tab._ai_preview_bar.sync(st, has_code_changes=(rev.text != baseline))
+        if tab is self._current_tab():
+            self._render(tab)
+
+    def _keep_ai_preview(self, tab: FileTab):
+        if not tab.is_ai_preview():
+            return
+        st = tab.ai_preview
+        new_text = tab.editor.toPlainText()
+        target_tab = self._tab_by_chat_id(st.target_tab_id)
+
+        if target_tab is None and st.target_path and os.path.isfile(st.target_path):
+            self.open_file_by_path(st.target_path, render=False)
+            resolved = str(Path(st.target_path).resolve())
+            for i in range(self._tabs.count()):
+                t = self._tabs.widget(i)
+                if (isinstance(t, FileTab) and not t.is_ai_preview()
+                        and t.file_path and str(Path(t.file_path).resolve()) == resolved):
+                    target_tab = t
+                    break
+
+        if target_tab is not None:
+            # Apply as a normal undoable edit on the vanilla tab.
+            _replace_text_keeping_scroll(target_tab.editor, new_text)
+            idx_preview = self._tabs.indexOf(tab)
+            if idx_preview >= 0:
+                self._close_tab(idx_preview, confirm=False)
+            idx_target = self._tabs.indexOf(target_tab)
+            if idx_target >= 0:
+                self._tabs.setCurrentIndex(idx_target)
+            self._render(target_tab)
+            return
+
+        # Brand-new scratch script with no target tab: promote into a normal tab.
+        tab.detach_ai_preview_bar()
+        tab.ai_created = False
+        tab.is_modified = True
+        tab.editor.clear_diff_baseline()
+        idx = self._tabs.indexOf(tab)
+        if idx >= 0:
+            self._sync_tab_label(idx, tab)
+
+    def _discard_ai_preview(self, tab: FileTab):
+        idx = self._tabs.indexOf(tab)
+        if idx >= 0:
+            self._close_tab(idx, confirm=False)
+
+    # ------------------------------------------------------------------
+    # External MCP server (for pi, Claude Code, Codex, Antigravity, etc.)
+    # ------------------------------------------------------------------
+
+    def _sync_external_mcp_server(self):
+        """Start, stop, or rebind the standalone localhost MCP server to match
+        Preferences → AI."""
+        enabled = bool(load_preference("ai/mcpServerEnabled", type_=bool))
+        port = int(load_preference("ai/mcpServerPort", type_=int))
+        srv = getattr(self, "_external_mcp_server", None)
+        if not enabled:
+            self._stop_external_mcp_server()
+            self._external_mcp_error = ""
+            return
+        if srv is not None and srv.port == port:
+            return
+        self._stop_external_mcp_server()
+        from belfryscad.window.ai_mcp import McpToolServer, external_mcp_tools
+        try:
+            srv = McpToolServer(
+                port=port,
+                context_provider=self._build_external_mcp_context,
+                tools=external_mcp_tools(),
+                extra_handlers={
+                    "push_preview_tab": self._mcp_push_preview_tab,
+                    "close_preview_tab": self._mcp_close_preview_tab,
+                    "render_tab": self._mcp_render_tab,
+                },
+            )
+            srv.start()
+            self._external_mcp_server = srv
+            self._external_mcp_error = ""
+            self.log(f"External MCP server listening on {srv.url}")
+        except OSError as e:
+            self._external_mcp_server = None
+            self._external_mcp_error = str(e)
+            self.log(f"WARNING: External MCP server could not bind port {port}: {e}")
+
+    def _stop_external_mcp_server(self):
+        srv = getattr(self, "_external_mcp_server", None)
+        if srv is None:
+            return
+        self._external_mcp_server = None
+        try:
+            srv.stop()
+        except Exception:      # noqa: BLE001
+            pass
+
+    def _build_external_mcp_context(self):
+        """Build a fresh live AIToolContext for an incoming external MCP call.
+        Safe to invoke from the MCP HTTP worker thread."""
+        from belfryscad.window.library_manager import _library_dir
+        from belfryscad.window.ai_tools import AIToolContext
+
+        state = self._live_state_threadsafe(want_tabs=True)
+        return AIToolContext(
+            library_dir=_library_dir(),
+            open_tabs=state.get("tabs") or [],
+            viewport_png=None,
+            viewport_note="",
+            geometry_summary=state.get("geometry") or "",
+            console_text=state.get("console") or "",
+            render_error=state.get("render_error") or "",
+            capture_view=self._capture_view_threadsafe,
+            live_state=self._live_state_threadsafe,
+            request_render=self._render_threadsafe,
+            render_and_wait=self._render_and_wait_threadsafe,
+            preview_scad=self._preview_scad_threadsafe,
+            check_geometry=self._check_geometry_threadsafe,
+            get_mesh=self._get_mesh_threadsafe,
+            close_tab=self._close_ai_tab_threadsafe,
+            live_tabs=self._live_tabs_threadsafe,
+            project_dirs=self._project_dirs_threadsafe,
+            profile_report=self._profile_report_threadsafe,
+            debug_control=self._debug_threadsafe,
+            tests_dir=self._testing_pane.directory,
+            gui_coverage=lambda: self._coverage,
+        )
+
+    def _push_ai_preview_threadsafe(self, payload: dict) -> dict:
+        """Create or update an [AI] preview tab on the GUI thread."""
+        from PySide6.QtCore import QMetaObject
+        req = {**payload, "done": threading.Event(), "result": None}
+        self._ai_push_preview_request = req
+        QMetaObject.invokeMethod(
+            self, "_service_ai_push_preview_request",
+            Qt.ConnectionType.QueuedConnection,
+        )
+        if not req["done"].wait(15):
+            return {"error": "Timed out updating AI preview tab."}
+        return req["result"] or {"error": "No response from GUI thread."}
+
+    @Slot()
+    def _service_ai_push_preview_request(self):
+        req = getattr(self, "_ai_push_preview_request", None)
+        if not req:
+            return
+        try:
+            target_tab_id = req.get("tab_id")
+            target_path = req.get("target_path")
+            filename = req.get("filename")
+            summary = req.get("summary") or ""
+            content = req.get("content")
+            old_text = req.get("old_text")
+            new_text = req.get("new_text")
+
+            if content is None:
+                if old_text is None or new_text is None:
+                    req["result"] = {
+                        "error": "Provide either `content` or both `old_text` and `new_text`."
+                    }
+                    return
+                # Resolve current text from an existing preview tab first,
+                # then the target vanilla tab, then target_path on disk.
+                existing_preview = self._find_ai_preview_tab(
+                    target_tab_id=target_tab_id,
+                    target_path=target_path,
+                    filename=filename,
+                )
+                if existing_preview is not None:
+                    base = existing_preview.editor.toPlainText()
+                else:
+                    target_tab = self._tab_by_chat_id(target_tab_id)
+                    if target_tab is None and target_path:
+                        resolved = str(Path(target_path).resolve())
+                        for i in range(self._tabs.count()):
+                            t = self._tabs.widget(i)
+                            if (isinstance(t, FileTab) and not t.is_ai_preview()
+                                    and t.file_path
+                                    and str(Path(t.file_path).resolve()) == resolved):
+                                target_tab = t
+                                break
+                    if target_tab is not None:
+                        base = target_tab.editor.toPlainText()
+                    elif target_path and os.path.isfile(target_path):
+                        with open(target_path, "r", encoding="utf-8") as f:
+                            base = f.read()
+                    else:
+                        req["result"] = {
+                            "error": "Could not find target tab or file for old_text replacement."
+                        }
+                        return
+                count = base.count(old_text)
+                if count == 0:
+                    req["result"] = {
+                        "error": "old_text was not found in the current buffer."
+                    }
+                    return
+                if count > 1:
+                    req["result"] = {
+                        "error": (f"old_text matched {count} places; include more "
+                                  "surrounding lines so it matches uniquely.")
+                    }
+                    return
+                content = base.replace(old_text, new_text, 1)
+
+            tab = self.push_ai_preview_tab(
+                content,
+                target_tab_id=target_tab_id,
+                target_path=target_path,
+                filename=filename,
+                summary=summary,
+                render=False,
+                focus=True,
+            )
+            st = tab.ai_preview
+            req["result"] = {
+                "tab_id": tab.chat_id,
+                "name": tab.display_name(),
+                "revision": st.index + 1,
+                "total_revisions": len(st.revisions),
+            }
+        except Exception as e:      # noqa: BLE001
+            req["result"] = {"error": str(e)}
+        finally:
+            req["done"].set()
+
+    def _mcp_push_preview_tab(self, _ctx, args: dict) -> str:
+        info = self._push_ai_preview_threadsafe(args)
+        if info.get("error"):
+            return f"Error: {info['error']}"
+        lines = [
+            f"Updated AI preview tab #{info['tab_id']} ({info['name']}) — "
+            f"Rev {info['revision']}/{info['total_revisions']}."
+        ]
+        if args.get("render", True):
+            wait_s = float(args.get("wait_seconds", 15) or 15)
+            r = self._render_and_wait_threadsafe(chat_id=info["tab_id"], wait_s=wait_s)
+            lines.append(self._format_mcp_render_result(r))
+        return "\n\n".join(lines)
+
+    def _mcp_close_preview_tab(self, _ctx, args: dict) -> str:
+        tab_id = args.get("tab_id")
+        if tab_id is None:
+            return "Error: tab_id is required."
+        return self._close_ai_tab_threadsafe(int(tab_id))
+
+    def _mcp_render_tab(self, _ctx, args: dict) -> str:
+        tab_id = args.get("tab_id")
+        profile = bool(args.get("profile", False))
+        wait_s = float(args.get("wait_seconds", 20) or 20)
+        r = self._render_and_wait_threadsafe(
+            chat_id=int(tab_id) if tab_id is not None else None,
+            profile=profile,
+            wait_s=wait_s,
+        )
+        return self._format_mcp_render_result(r)
+
+    @staticmethod
+    def _format_mcp_render_result(r: dict) -> str:
+        if r.get("ok") is True:
+            parts = ["Render succeeded."]
+            if r.get("geometry"):
+                parts.append(r["geometry"])
+            if r.get("console"):
+                parts.append("Console:\n" + r["console"])
+            return "\n\n".join(parts)
+        if r.get("ok") is None:
+            return r.get("note") or "Render is still running."
+        parts = [f"Render failed: {r.get('error') or 'unknown error'}"]
+        if r.get("console"):
+            parts.append("Console:\n" + r["console"])
+        return "\n\n".join(parts)

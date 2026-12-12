@@ -1,3 +1,4 @@
+import difflib
 import os
 import re
 import sys
@@ -20,17 +21,57 @@ from PySide6.QtGui import (
 )
 from PySide6.QtCore import (
     Qt, QRect, QSize, QRegularExpression, QPoint, QPointF, QEvent, Signal,
-    QStringListModel, QUrl,
+    QStringListModel, QTimer, QUrl,
 )
 
 from belfryscad.window import cursors
 from belfryscad.window.ui_colors import (
     bookmark_pill_colors,
+    diff_gutter_colors, diff_line_tint_rgba,
     execution_line_color, find_bar_bg, find_match_colors, find_no_match_colors,
     fold_arrow_color, guide_colors, gutter_colors, on_appearance_change,
     whitespace_marker_color,
     syntax_colors,
 )
+
+
+def compute_line_diff(
+    baseline: str, current: str,
+) -> tuple[dict[int, str], dict[int, list[str]], list[str], dict[int, list[str]]]:
+    """Compare `baseline` against `current` line-by-line.
+
+    Returns ``(line_status, deleted_before, deleted_at_eof, replaced_old)``:
+      - ``line_status``: ``{0-indexed block: "added" | "modified"}``
+      - ``deleted_before``: ``{0-indexed block: [removed baseline lines]}``
+      - ``deleted_at_eof``: ``[removed baseline lines after the last block]``
+      - ``replaced_old``: ``{0-indexed block: [baseline lines replaced by this hunk]}``
+    """
+    if baseline == current:
+        return {}, {}, [], {}
+    old_lines = baseline.splitlines()
+    new_lines = current.splitlines()
+    n_new = len(new_lines)
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    line_status: dict[int, str] = {}
+    deleted_before: dict[int, list[str]] = {}
+    deleted_at_eof: list[str] = []
+    replaced_old: dict[int, list[str]] = {}
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "insert":
+            for j in range(j1, j2):
+                line_status[j] = "added"
+        elif tag == "replace":
+            old_chunk = old_lines[i1:i2]
+            for j in range(j1, j2):
+                line_status[j] = "modified"
+                replaced_old[j] = old_chunk
+        elif tag == "delete":
+            removed = old_lines[i1:i2]
+            if j1 < n_new:
+                deleted_before.setdefault(j1, []).extend(removed)
+            else:
+                deleted_at_eof.extend(removed)
+    return line_status, deleted_before, deleted_at_eof, replaced_old
 
 
 def _compute_fold_regions(doc) -> dict[int, int]:
@@ -406,14 +447,27 @@ class LineNumberArea(QWidget):
         if event.button() != Qt.MouseButton.LeftButton:
             return
         x = event.position().x()
-        fold_x = self.width() - 14
+        y = int(event.position().y())
         ed = self._editor
+        # Clicking the red deletion triangle opens the deleted-lines popover.
+        if x >= self.width() - 10 and (ed._diff_deleted or ed._diff_eof_deleted):
+            block = self.block_at_y(y)
+            if block is not None:
+                bn = block.blockNumber()
+                last_bn = ed.document().blockCount() - 1
+                if bn in ed._diff_deleted:
+                    ed._show_deleted_popup(bn, False, event.globalPosition().toPoint())
+                    return
+                if bn == last_bn and ed._diff_eof_deleted:
+                    ed._show_deleted_popup(bn, True, event.globalPosition().toPoint())
+                    return
+        fold_x = self.width() - 17
         if x >= fold_x:
-            block = self.block_at_y(int(event.position().y()))
+            block = self.block_at_y(y)
             if block:
                 ed.toggle_fold(block.blockNumber())
         elif x < 14:
-            block = self.block_at_y(int(event.position().y()))
+            block = self.block_at_y(y)
             if block:
                 ed.toggle_breakpoint(block.blockNumber())
 
@@ -430,6 +484,16 @@ class LineNumberArea(QWidget):
         menu.addAction("Remove Bookmark" if marked else "Add Bookmark",
                        lambda: self._editor.toggle_bookmark(line))
         return menu
+
+    def event(self, event):
+        if event.type() == QEvent.Type.ToolTip:
+            tip = self._editor._diff_tooltip_at_y(int(event.pos().y()))
+            if tip:
+                QToolTip.showText(event.globalPos(), tip, self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(event)
 
     def contextMenuEvent(self, event):
         menu = self.context_menu(int(event.pos().y()))
@@ -455,8 +519,8 @@ class ViewGroup(list):
 
 #: Highlights that belong to the file, so every view shows them. The
 #: current-line band and bracket match follow each view's own caret.
-_SHARED_HIGHLIGHTS = ("_coverage_selections", "_error_selections", "_selection_extra",
-                      "_find_selections", "_exec_selection")
+_SHARED_HIGHLIGHTS = ("_diff_selections", "_coverage_selections", "_error_selections",
+                      "_selection_extra", "_find_selections", "_exec_selection")
 
 
 class _LineMarks:
@@ -1509,6 +1573,21 @@ class CodeEditor(QPlainTextEdit):
         )
 
         self._error_selections: list = []
+        # Diff gutter & optional inline line tints (unsaved changes on normal
+        # tabs, or AI-vs-target diff on AI preview tabs).
+        self._diff_baseline: str | None = None
+        self._diff_tint_lines: bool = False
+        self._diff_line_status: dict[int, str] = {}
+        self._diff_deleted: dict[int, list[str]] = {}
+        self._diff_eof_deleted: list[str] = []
+        self._diff_replaced: dict[int, list[str]] = {}
+        self._diff_selections: list = []
+        self._diff_badge_rects: list[tuple[QRect, int, bool]] = []
+        self._deleted_popup = None
+        self._diff_timer = QTimer(self)
+        self._diff_timer.setSingleShot(True)
+        self._diff_timer.setInterval(80)
+        self._diff_timer.timeout.connect(self._recompute_diff)
         # A parse-error squiggle is an ExtraSelection anchored in the
         # document: left in place, it stretches under everything typed
         # inside it (#388). Any edit drops it; the next render puts a fresh
@@ -1672,7 +1751,7 @@ class CodeEditor(QPlainTextEdit):
 
     def line_number_area_width(self):
         digits = max(1, len(str(self.blockCount())))
-        return 6 + self._BP_W + self.fontMetrics().horizontalAdvance("9") * digits + 14
+        return 6 + self._BP_W + self.fontMetrics().horizontalAdvance("9") * digits + 17
 
     def _update_line_number_area_width(self):
         self.setViewportMargins(self.line_number_area_width(), 0, 0, 0)
@@ -1710,9 +1789,16 @@ class CodeEditor(QPlainTextEdit):
 
         lh = self.fontMetrics().height()
         bp_w = self._BP_W
-        num_w = self._line_number_area.width() - 16 - bp_w
+        gutter_w = self._line_number_area.width()
+        diff_w = 3
+        num_w = gutter_w - 16 - diff_w - bp_w
         bookmarked = set(self.bookmark_lines())
         breakpoints = self.breakpoint_lines()
+        added_col, mod_col, del_col = diff_gutter_colors()
+        diff_status = self._diff_line_status
+        diff_deleted = self._diff_deleted
+        diff_eof_deleted = self._diff_eof_deleted
+        last_block_num = self.document().blockCount() - 1
 
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
@@ -1758,10 +1844,143 @@ class CodeEditor(QPlainTextEdit):
                                QPoint(cx,     cy + 3)]
                     painter.drawPolygon(pts)
 
+                # Diff gutter bar (rightmost 3px) + bold deletion triangle
+                status = diff_status.get(block_number)
+                if status == "added":
+                    painter.fillRect(gutter_w - diff_w, top, diff_w, bottom - top, QColor(added_col))
+                elif status == "modified":
+                    painter.fillRect(gutter_w - diff_w, top, diff_w, bottom - top, QColor(mod_col))
+                if block_number in diff_deleted:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(del_col))
+                    x0 = gutter_w - 8
+                    cy = max(5, top)
+                    painter.drawPolygon([
+                        QPoint(x0, cy - 5),
+                        QPoint(gutter_w, cy),
+                        QPoint(x0, cy + 5),
+                    ])
+                if block_number == last_block_num and diff_eof_deleted:
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(del_col))
+                    x0 = gutter_w - 8
+                    cy = bottom - 5
+                    painter.drawPolygon([
+                        QPoint(x0, cy - 5),
+                        QPoint(gutter_w, cy),
+                        QPoint(x0, cy + 5),
+                    ])
+
             block = block.next()
             top = bottom
             bottom = top + round(self.blockBoundingRect(block).height())
             block_number += 1
+
+    # ------------------------------------------------------------------
+    # Diff gutter & inline highlights
+    # ------------------------------------------------------------------
+
+    def set_diff_baseline(self, text: str | None, *, tint_lines: bool | None = None):
+        """Set the baseline text to diff against (or None to disable).
+
+        Normal tabs pass the last saved disk text with ``tint_lines=False``
+        (gutter bars only). AI preview tabs pass the linked target tab's text
+        with ``tint_lines=True`` (gutter bars + subtle inline line tints).
+        """
+        for v in self.views:
+            v._diff_baseline = text
+            if tint_lines is not None:
+                v._diff_tint_lines = tint_lines
+            v._diff_timer.stop()
+            v._recompute_diff()
+
+    def clear_diff_baseline(self):
+        self.set_diff_baseline(None, tint_lines=False)
+
+    def _recompute_diff(self):
+        if self._diff_baseline is None:
+            had_any = bool(
+                self._diff_line_status or self._diff_deleted
+                or self._diff_eof_deleted or self._diff_selections
+            )
+            self._diff_line_status = {}
+            self._diff_deleted = {}
+            self._diff_eof_deleted = []
+            self._diff_replaced = {}
+            self._diff_selections = []
+            if had_any:
+                self._line_number_area.update()
+                self.viewport().update()
+                self._refresh_extra_selections()
+            return
+        status, deleted, eof_del, replaced = compute_line_diff(
+            self._diff_baseline, self.toPlainText()
+        )
+        self._diff_line_status = status
+        self._diff_deleted = deleted
+        self._diff_eof_deleted = eof_del
+        self._diff_replaced = replaced
+        self._rebuild_diff_selections()
+        self._line_number_area.update()
+        self.viewport().update()
+
+    def _rebuild_diff_selections(self):
+        if not self._diff_tint_lines or not self._diff_line_status:
+            if self._diff_selections:
+                self._diff_selections = []
+                self._refresh_extra_selections()
+            return
+        added_rgba, mod_rgba = diff_line_tint_rgba()
+        added_fmt = QTextCharFormat()
+        added_fmt.setBackground(QColor(*added_rgba))
+        added_fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
+        mod_fmt = QTextCharFormat()
+        mod_fmt.setBackground(QColor(*mod_rgba))
+        mod_fmt.setProperty(QTextFormat.Property.FullWidthSelection, True)
+        doc = self.document()
+        sels = []
+        for bn, kind in sorted(self._diff_line_status.items()):
+            block = doc.findBlockByNumber(bn)
+            if not block.isValid():
+                continue
+            sel = QTextEdit.ExtraSelection()
+            sel.format = added_fmt if kind == "added" else mod_fmt
+            c = QTextCursor(block)
+            c.clearSelection()
+            sel.cursor = c
+            sels.append(sel)
+        self._diff_selections = sels
+        self._refresh_extra_selections()
+
+    def _diff_tooltip_at_y(self, y: int) -> str:
+        """Return an HTML tooltip showing deleted/previous lines at gutter y."""
+        if self._diff_baseline is None:
+            return ""
+        block = self._line_number_area.block_at_y(y)
+        if block is None:
+            return ""
+        bn = block.blockNumber()
+        from html import escape
+        parts: list[str] = []
+        removed = self._diff_deleted.get(bn)
+        if removed:
+            snippet = "\n".join(removed[:12])
+            if len(removed) > 12:
+                snippet += f"\n… (+{len(removed) - 12} more lines)"
+            parts.append(f"<b>Deleted above:</b><pre>{escape(snippet)}</pre>")
+        replaced = self._diff_replaced.get(bn)
+        if replaced:
+            snippet = "\n".join(replaced[:12])
+            if len(replaced) > 12:
+                snippet += f"\n… (+{len(replaced) - 12} more lines)"
+            parts.append(f"<b>Previously:</b><pre>{escape(snippet)}</pre>")
+        if bn == self.document().blockCount() - 1 and self._diff_eof_deleted:
+            removed_eof = self._diff_eof_deleted
+            snippet = "\n".join(removed_eof[:12])
+            if len(removed_eof) > 12:
+                snippet += f"\n… (+{len(removed_eof) - 12} more lines)"
+            parts.append(f"<b>Deleted at end:</b><pre>{escape(snippet)}</pre>")
+        return "".join(parts)
 
     # ------------------------------------------------------------------
     # Code folding
@@ -1770,6 +1989,8 @@ class CodeEditor(QPlainTextEdit):
     def _on_doc_changed(self):
         if not self._fold_busy:
             self._fold_dirty = True
+        if self._diff_baseline is not None:
+            self._diff_timer.start()
         self._line_number_area.update()
 
     def _recompute_fold_regions(self):
@@ -2134,6 +2355,14 @@ class CodeEditor(QPlainTextEdit):
     def mousePressEvent(self, event):
         # Clicking elsewhere ends the nudge, as it ends any other selection.
         self.disarm_value_nudge()
+        if (event.button() == Qt.MouseButton.LeftButton
+                and self._diff_badge_rects):
+            pt = event.position().toPoint()
+            for rect, bn, is_eof in self._diff_badge_rects:
+                if rect.contains(pt):
+                    self._show_deleted_popup(bn, is_eof, event.globalPosition().toPoint())
+                    event.accept()
+                    return
         # Cmd-click (Ctrl off macOS) on an include/use opens the file, as
         # OpenSCAD's Ctrl-click does (#809).
         if (event.button() == Qt.MouseButton.LeftButton
@@ -3407,8 +3636,162 @@ class CodeEditor(QPlainTextEdit):
             self._apply_wrap_indent()
         super().paintEvent(event)
         self._paint_trailing_spaces()
+        if self._diff_deleted or self._diff_eof_deleted:
+            self._paint_diff_delete_markers()
         if self._wrapping():
             self._paint_wrap_markers()
+
+    def _paint_diff_delete_markers(self):
+        """Draw a thin red hairline across the viewport where baseline lines
+        were deleted (and a compact `-N` badge on AI preview tabs)."""
+        _, _, del_hex = diff_gutter_colors()
+        line_col = QColor(del_hex)
+        line_col.setAlpha(180 if self._diff_tint_lines else 115)
+        painter = QPainter(self.viewport())
+        w = self.viewport().width()
+        h = self.viewport().height()
+        offset = self.contentOffset()
+        last_bn = self.document().blockCount() - 1
+        fm = self.fontMetrics()
+        self._diff_badge_rects = []
+
+        def draw_cut(y: int, count: int, bn: int, is_eof: bool):
+            y = max(1, min(y, h - 2))
+            painter.fillRect(0, y - 1, w, 2, line_col)
+            if self._diff_tint_lines and count > 0:
+                badge = f"-{count}"
+                bw = fm.horizontalAdvance(badge) + 10
+                bh = max(14, fm.height() - 2)
+                bx = max(4, w - bw - 6)
+                by = max(1, min(y - bh // 2, h - bh - 1))
+                bg = QColor(del_hex)
+                bg.setAlpha(215)
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(bg)
+                rect = QRect(bx, by, bw, bh)
+                painter.drawRoundedRect(rect, 3, 3)
+                painter.setPen(QColor("#FFFFFF"))
+                painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, badge)
+                self._diff_badge_rects.append((rect, bn, is_eof))
+
+        block = self.firstVisibleBlock()
+        while block.isValid():
+            geom = self.blockBoundingGeometry(block).translated(offset)
+            top = round(geom.top())
+            if top > h:
+                break
+            if block.isVisible():
+                bn = block.blockNumber()
+                removed = self._diff_deleted.get(bn)
+                if removed:
+                    draw_cut(top, len(removed), bn, False)
+                if bn == last_bn and self._diff_eof_deleted:
+                    bot = top + round(self.blockBoundingRect(block).height())
+                    if bot <= h + 4:
+                        draw_cut(bot, len(self._diff_eof_deleted), bn, True)
+            block = block.next()
+
+    def _show_deleted_popup(self, block_number: int, is_eof: bool, global_pos: QPoint):
+        """Open an inline popover showing deleted baseline lines with Restore
+        and Back/Close buttons."""
+        removed = (
+            list(self._diff_eof_deleted) if is_eof
+            else list(self._diff_deleted.get(block_number) or [])
+        )
+        if not removed:
+            return
+        if self._deleted_popup is not None:
+            self._deleted_popup.close()
+
+        popup = QFrame(self, Qt.WindowType.Popup | Qt.WindowType.FramelessWindowHint)
+        popup.setFrameShape(QFrame.Shape.StyledPanel)
+        popup.setAutoFillBackground(True)
+        pal = popup.palette()
+        pal.setColor(QPalette.ColorRole.Window, QColor(find_bar_bg()))
+        popup.setPalette(pal)
+
+        layout = QVBoxLayout(popup)
+        layout.setContentsMargins(8, 6, 8, 6)
+        layout.setSpacing(6)
+
+        n = len(removed)
+        hdr = QLabel(f"Deleted {n} {'line' if n == 1 else 'lines'}")
+        hdr.setStyleSheet("font-weight: bold;")
+        layout.addWidget(hdr)
+
+        view = QPlainTextEdit()
+        view.setReadOnly(True)
+        view.setFont(self.font())
+        view.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        view.setPlainText("\n".join(removed))
+        # Subtle red background matching the deletion indicator.
+        _, _, del_hex = diff_gutter_colors()
+        del_bg = QColor(del_hex)
+        del_bg.setAlpha(45)
+        vpal = view.palette()
+        base = self.palette().color(QPalette.ColorRole.Base)
+        # Blend del_bg over editor Base so syntax/text contrast stays readable.
+        a = del_bg.alphaF()
+        blended = QColor(
+            round(base.red() * (1 - a) + del_bg.red() * a),
+            round(base.green() * (1 - a) + del_bg.green() * a),
+            round(base.blue() * (1 - a) + del_bg.blue() * a),
+        )
+        vpal.setColor(QPalette.ColorRole.Base, blended)
+        vpal.setColor(QPalette.ColorRole.Text, self.palette().color(QPalette.ColorRole.Text))
+        view.setPalette(vpal)
+        lh = max(16, self.fontMetrics().lineSpacing())
+        view.setFixedHeight(min(max(2, n) * lh + 12, 260))
+        view.setMinimumWidth(min(540, max(280, self.viewport().width() - 40)))
+        layout.addWidget(view)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        btn_row.addStretch(1)
+        btn_restore = QPushButton("Restore")
+        btn_restore.setEnabled(not self.isReadOnly())
+        btn_restore.setToolTip("Reinsert these deleted lines into the editor (undoable)")
+        btn_back = QPushButton("Back")
+        btn_back.setToolTip("Close without restoring")
+        btn_row.addWidget(btn_restore)
+        btn_row.addWidget(btn_back)
+        layout.addLayout(btn_row)
+
+        def on_restore():
+            popup.close()
+            self._restore_deleted_lines(block_number, is_eof, removed)
+
+        btn_restore.clicked.connect(on_restore)
+        btn_back.clicked.connect(popup.close)
+
+        self._deleted_popup = popup
+        popup.adjustSize()
+        # Keep popup inside the current screen bounds.
+        pos = QPoint(global_pos.x() + 6, global_pos.y() + 6)
+        screen = QApplication.screenAt(global_pos) or QApplication.primaryScreen()
+        if screen is not None:
+            avail = screen.availableGeometry()
+            pos.setX(max(avail.left(), min(pos.x(), avail.right() - popup.width())))
+            pos.setY(max(avail.top(), min(pos.y(), avail.bottom() - popup.height())))
+        popup.move(pos)
+        popup.show()
+
+    def _restore_deleted_lines(self, block_number: int, is_eof: bool, removed: list[str]):
+        """Reinsert previously deleted baseline lines as a normal undoable edit."""
+        if self.isReadOnly() or not removed:
+            return
+        doc = self.document()
+        if is_eof:
+            end_pos = max(0, doc.characterCount() - 1)
+            prefix = "" if self.toPlainText().endswith("\n") or end_pos == 0 else "\n"
+            self.replace_span(end_pos, end_pos, prefix + "\n".join(removed))
+        else:
+            block = doc.findBlockByNumber(block_number)
+            if not block.isValid():
+                return
+            pos = block.position()
+            self.replace_span(pos, pos, "\n".join(removed) + "\n")
+        self._recompute_diff()
 
     def _paint_trailing_spaces(self):
         """A faint dot in every space that sits at the end of a line.
@@ -3527,6 +3910,7 @@ class CodeEditor(QPlainTextEdit):
         self._keep_selection_visible()
         for sel in self._exec_selection:
             sel.format.setBackground(QColor(execution_line_color()))
+        self._rebuild_diff_selections()
         self._update_current_line()     # re-derives its band from the new theme
         self._line_number_area.update()
 
@@ -3604,10 +3988,10 @@ class CodeEditor(QPlainTextEdit):
         self._refresh_extra_selections()
 
     def _refresh_extra_selections(self):
-        # The current-line band first, then coverage: background tints every
-        # other marker paints over.
+        # The current-line band and diff tints first, then coverage: background
+        # tints every other marker paints over.
         self.setExtraSelections(
-            self._current_line_selection
+            self._current_line_selection + self._diff_selections
             + self._coverage_selections + self._error_selections + self._selection_extra
             + self._find_selections + self._exec_selection + self._bracket_selections
         )

@@ -89,6 +89,8 @@ _DEFAULTS = {
     "ai/activeProvider": "openai",
     "ai/claudeCliPath": "",   # empty -> look on PATH
     "ai/openscadCompat": False,  # False -> AI may use BelfrySCAD language extensions
+    "ai/mcpServerEnabled": False,
+    "ai/mcpServerPort": 41234,
     # One object per disconnected piece in 3MF/AMF/OBJ/PLY/VRML/X3D. Off
     # matches OpenSCAD, which writes one object however many pieces a model
     # is in; on was the only behaviour until issue #319, where a slicer
@@ -665,6 +667,43 @@ class PreferencesDialog(QDialog):
             lambda checked: self._emit("ai/openscadCompat", bool(checked)))
         ai_form.addRow("Compatibility:", self._ai_openscad_compat)
 
+        # --- External MCP server (for pi, Claude Code, Codex, etc.) ---
+        mcp_sep = QFrame()
+        mcp_sep.setFrameShape(QFrame.Shape.HLine)
+        mcp_sep.setFrameShadow(QFrame.Shadow.Sunken)
+        ai_form.addRow(mcp_sep)
+
+        self._mcp_enabled = QCheckBox(
+            "Enable local MCP server for external AI agents")
+        self._mcp_enabled.setToolTip(
+            "Exposes BelfrySCAD's read, inspect, render, and [AI] preview-tab "
+            "tools on 127.0.0.1 so external agents (pi, Claude Code, Codex, etc.) "
+            "can work with your live session without writing to disk.")
+        self._mcp_enabled.setChecked(
+            bool(load_preference("ai/mcpServerEnabled", type_=bool)))
+        self._mcp_enabled.toggled.connect(self._on_mcp_settings_changed)
+        ai_form.addRow("MCP Server:", self._mcp_enabled)
+
+        mcp_port_row = QHBoxLayout()
+        mcp_port_row.setSpacing(6)
+        self._mcp_port = QSpinBox()
+        self._mcp_port.setRange(1024, 65535)
+        self._mcp_port.setValue(int(load_preference("ai/mcpServerPort", type_=int)))
+        self._mcp_port.valueChanged.connect(self._on_mcp_settings_changed)
+        mcp_port_row.addWidget(self._mcp_port)
+        self._mcp_copy_cfg = QPushButton("Copy MCP Config")
+        self._mcp_copy_cfg.setToolTip("Copy a JSON MCP server snippet for external agents.")
+        self._mcp_copy_cfg.clicked.connect(self._copy_mcp_config)
+        mcp_port_row.addWidget(self._mcp_copy_cfg)
+        mcp_port_row.addStretch(1)
+        ai_form.addRow("MCP Port:", mcp_port_row)
+
+        self._mcp_status = QLabel()
+        self._mcp_status.setWordWrap(True)
+        self._mcp_status.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        ai_form.addRow("", self._mcp_status)
+        self._refresh_mcp_status()
+
         self._ai_preset.currentIndexChanged.connect(self._on_ai_preset_changed)
         self._load_ai_preset_fields()
 
@@ -829,6 +868,46 @@ class PreferencesDialog(QDialog):
     def _on_ai_preset_changed(self):
         self._emit("ai/activeProvider", self._ai_preset.currentData())
         self._load_ai_preset_fields()
+
+    def _on_mcp_settings_changed(self, *_):
+        save_preferences({
+            "ai/mcpServerEnabled": bool(self._mcp_enabled.isChecked()),
+            "ai/mcpServerPort": int(self._mcp_port.value()),
+        })
+        if self._on_change:
+            self._on_change()
+        self._refresh_mcp_status()
+
+    def _refresh_mcp_status(self):
+        parent = self.parent()
+        srv = getattr(parent, "_external_mcp_server", None) if parent is not None else None
+        err = getattr(parent, "_external_mcp_error", "") if parent is not None else ""
+        if not self._mcp_enabled.isChecked():
+            self._mcp_status.setStyleSheet("")
+            self._mcp_status.setText("Stopped.")
+        elif err:
+            self._mcp_status.setStyleSheet("color: #c0392b;")
+            self._mcp_status.setText(f"Could not start: {err}")
+        elif srv is not None:
+            self._mcp_status.setStyleSheet("")
+            self._mcp_status.setText(f"Listening on {srv.url}")
+        else:
+            port = int(self._mcp_port.value())
+            self._mcp_status.setStyleSheet("")
+            self._mcp_status.setText(f"Configured for http://127.0.0.1:{port}/mcp")
+
+    def _copy_mcp_config(self):
+        port = int(self._mcp_port.value())
+        snippet = json.dumps({
+            "mcpServers": {
+                "belfryscad": {
+                    "type": "http",
+                    "url": f"http://127.0.0.1:{port}/mcp",
+                }
+            }
+        }, indent=2)
+        QApplication.clipboard().setText(snippet)
+        self._mcp_status.setText(f"Copied MCP config for http://127.0.0.1:{port}/mcp to clipboard.")
 
     def _save_ai_base_url(self):
         if not getattr(self, "_loading_ai", False):
