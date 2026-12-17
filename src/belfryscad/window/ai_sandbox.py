@@ -32,9 +32,11 @@ from belfryscad.window.ai_tools import (
     active_tab, ask_user, bosl2_docs, check_geometry, close_ai_tab,
     debug_resume, debug_start,
     debug_state, debug_stop, describe_geometry, evaluate_expression,
-    get_mesh, list_library_files, list_parameters, list_project_files, open_tabs,
+    get_mesh, list_crash_backups, list_library_files, list_parameters,
+    list_project_files, open_tabs,
     propose_new_script, propose_parameter_change, propose_script_edit,
-    propose_script_replace, read_console, read_library_file, read_open_script,
+    propose_script_replace, read_console, read_crash_backup, read_library_file,
+    read_open_script,
     read_profile, read_project_file, render as render_tool, schedule_followup,
     search_library, view_viewport,
 )
@@ -214,7 +216,17 @@ class _CadHandle:
     def geometry(self) -> str:
         return describe_geometry(self._ctx)
 
-    def check(self) -> str:
+    def backups(self, limit: int = 30) -> str:
+        """List crash-backup .scad files saved by BelfrySCAD on render."""
+        return list_crash_backups(self._ctx, limit=limit)
+
+    def read_backup(self, filename: str, start_line: int | None = None,
+                    end_line: int | None = None) -> str:
+        """Read a crash-backup .scad file by filename from cad.backups()."""
+        return read_crash_backup(self._ctx, filename,
+                                 start_line=start_line, end_line=end_line)
+
+    def check(self, id: int | None = None) -> str:
         return check_geometry(self._ctx)
 
     def mesh(self) -> list[dict] | str:

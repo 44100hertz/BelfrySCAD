@@ -2758,7 +2758,14 @@ class MainWindow(QMainWindow):
             if tab.backup_path is None:
                 folder = backups_dir()
                 os.makedirs(folder, exist_ok=True)
-                base = os.path.splitext(os.path.basename(str(tab.file_path)))[0] if tab.file_path else "unsaved"
+                if tab.file_path:
+                    base = os.path.splitext(os.path.basename(str(tab.file_path)))[0]
+                elif tab.is_ai_preview() and tab.ai_preview and tab.ai_preview.target_name:
+                    raw = os.path.splitext(os.path.basename(str(tab.ai_preview.target_name)))[0]
+                    safe = "".join(c if (c.isalnum() or c in "._-") else "_" for c in raw).strip("._-")
+                    base = f"ai-{safe}" if safe else "ai-unsaved"
+                else:
+                    base = "unsaved"
                 fd, tab.backup_path = tempfile.mkstemp(prefix=f"{base}-backup-", suffix=".scad", dir=folder)
                 os.close(fd)
             with open(tab.backup_path, "w", encoding="utf-8", newline="") as f:
@@ -5490,6 +5497,9 @@ class MainWindow(QMainWindow):
                 continue
             if tab.file_path and not tab.file_path.lower().endswith(".scad"):
                 continue
+            ai_st = tab.ai_preview if tab.is_ai_preview() else None
+            rev_str = (f"{ai_st.index + 1}/{len(ai_st.revisions)}"
+                       if ai_st and ai_st.revisions else None)
             tabs.append(TabSnapshot(
                 id=tab.chat_id,
                 name=tab.display_name(),
@@ -5499,6 +5509,10 @@ class MainWindow(QMainWindow):
                 active=(tab is current),
                 overrides=dict(getattr(tab, "customizer_overrides", None) or {}),
                 ai_created=bool(getattr(tab, "ai_created", False) and not tab.file_path),
+                ai_preview=bool(ai_st is not None),
+                target_tab_id=ai_st.target_tab_id if ai_st is not None else None,
+                target_path=ai_st.target_path if ai_st is not None else None,
+                revision=rev_str,
             ))
         return tabs
 

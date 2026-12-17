@@ -21,12 +21,14 @@ from belfryscad.window.ai_tools import TOOLS, AIToolContext, ToolImage, run_tool
 
 PROTOCOL_VERSION = "2024-11-05"
 
-# Read-only / inspect / debug tools from ai_tools.py that make sense for an
-# external MCP harness (excludes chat-pane-only propose_*, schedule_followup,
-# and ask_user).
+# Read-only / inspect tools from ai_tools.py that make sense for an external
+# MCP harness (excludes chat-pane-only propose_*, schedule_followup, ask_user,
+# and stateful/unused debug_* and read_profile tools).
 _EXTERNAL_PASSTHROUGH_NAMES = {
     "list_open_scripts",
     "read_open_script",
+    "list_crash_backups",
+    "read_crash_backup",
     "list_project_files",
     "read_project_file",
     "list_library_files",
@@ -39,11 +41,6 @@ _EXTERNAL_PASSTHROUGH_NAMES = {
     "check_geometry",
     "read_console",
     "evaluate_expression",
-    "read_profile",
-    "debug_start",
-    "debug_resume",
-    "debug_state",
-    "debug_stop",
 }
 
 EXTERNAL_CUSTOM_TOOLS: list[dict] = [
@@ -236,6 +233,7 @@ class McpToolServer(ThreadingHTTPServer):
         self._context_provider = context_provider
         self._tools = list(tools) if tools is not None else list(TOOLS)
         self._extra_handlers = dict(extra_handlers or {})
+        self._call_lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     @property
@@ -275,10 +273,15 @@ class McpToolServer(ThreadingHTTPServer):
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "belfryscad", "version": "1"},
                 "instructions": (
-                    "BelfrySCAD live CAD session. Read open tabs, project files, "
-                    "and libraries, inspect geometry/viewport/console/profiler, "
-                    "and push edits via push_preview_tab rather than writing .scad "
-                    "files directly to disk."
+                    "BelfrySCAD live CAD session. Always call list_open_scripts "
+                    "first to confirm the active tab and any existing [AI] preview "
+                    "tabs. Push all .scad edits via push_preview_tab rather than "
+                    "writing .scad files directly to disk so the user can review "
+                    "diffs, step revisions, and click Keep or Discard. After "
+                    "rendering, inspect view_viewport and check_geometry to verify "
+                    "the 3D result. After a crash or restart, use "
+                    "list_crash_backups and read_crash_backup to recover unsaved "
+                    "tabs without touching the user's filesystem."
                 ),
             })
         if method == "tools/list":
@@ -291,21 +294,30 @@ class McpToolServer(ThreadingHTTPServer):
             params = req.get("params") or {}
             name = params.get("name", "")
             args = params.get("arguments") or {}
-            ctx = self._context_provider() if self._context_provider is not None else self.context
-            if ctx is None:
-                result: str | ToolImage = "Error: no active BelfrySCAD session."
-            elif name in self._extra_handlers:
-                try:
-                    result = self._extra_handlers[name](ctx, args)
-                except Exception as e:      # noqa: BLE001
-                    result = f"Error: {e}"
-            else:
-                result = run_tool(ctx, name, args)
+            # Serialize tool execution: MainWindow's GUI-thread bridge uses
+            # single-slot request/event attributes, so concurrent HTTP calls
+            # from ThreadingHTTPServer would otherwise race and time out.
+            with self._call_lock:
+                ctx = self._context_provider() if self._context_provider is not None else self.context
+                if ctx is None:
+                    result: str | ToolImage = "Error: no active BelfrySCAD session."
+                elif name in self._extra_handlers:
+                    try:
+                        result = self._extra_handlers[name](ctx, args)
+                    except Exception as e:      # noqa: BLE001
+                        result = f"Error: {e}"
+                else:
+                    result = run_tool(ctx, name, args)
             if isinstance(result, ToolImage):
-                return self._ok(req_id, {"content": [
-                    {"type": "image", "data": result.data_b64,
-                     "mimeType": result.mime},
-                ], "isError": False})
+                content = []
+                if result.caption:
+                    content.append({"type": "text", "text": result.caption})
+                content.append({
+                    "type": "image",
+                    "data": result.data_b64,
+                    "mimeType": result.mime,
+                })
+                return self._ok(req_id, {"content": content, "isError": False})
             return self._ok(req_id, {
                 "content": [{"type": "text", "text": str(result)}],
                 "isError": str(result).startswith("Error:"),

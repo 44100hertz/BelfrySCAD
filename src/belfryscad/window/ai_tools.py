@@ -114,6 +114,10 @@ class TabSnapshot:
     active: bool = False
     overrides: dict = field(default_factory=dict)
     ai_created: bool = False
+    ai_preview: bool = False
+    target_tab_id: int | None = None
+    target_path: str | None = None
+    revision: str | None = None
 
 
 @dataclass
@@ -608,6 +612,8 @@ class AIToolContext:
     # Set by run_tests: the report from the model's own last run. Not a
     # callable -- it is this turn's own state, not the GUI's.
     last_test_coverage: object = None
+    # Optional override for BelfrySCAD's crash-backups directory (tests).
+    backups_dir: Path | None = None
 
 
 def is_path_within(root: Path, path: Path) -> bool:
@@ -968,13 +974,103 @@ def list_open_scripts(ctx: AIToolContext) -> str:
     tabs = open_tabs(ctx)
     if not tabs:
         return "No scripts are currently open."
-    return json.dumps([
-        {
+    rows = []
+    for t in tabs:
+        row: dict = {
             "id": t.id, "name": t.name, "path": t.path,
             "modified": t.modified, "active": t.active,
         }
-        for t in tabs
-    ], indent=2)
+        if t.ai_preview:
+            row["ai_preview"] = True
+            if t.target_tab_id is not None:
+                row["target_tab_id"] = t.target_tab_id
+            if t.target_path:
+                row["target_path"] = t.target_path
+            if t.revision:
+                row["revision"] = t.revision
+        rows.append(row)
+    return json.dumps(rows, indent=2)
+
+
+def _backups_root(ctx: AIToolContext) -> Path:
+    if getattr(ctx, "backups_dir", None) is not None:
+        return Path(ctx.backups_dir)
+    from belfryscad.settings import backups_dir
+    return Path(backups_dir())
+
+
+def list_crash_backups(ctx: AIToolContext, limit: int = 30) -> str:
+    """List crash-backup .scad files saved by BelfrySCAD on render."""
+    import datetime
+
+    folder = _backups_root(ctx)
+    if not folder.is_dir():
+        return "No crash backups found."
+    try:
+        cap = max(1, min(100, int(limit)))
+    except (TypeError, ValueError):
+        cap = 30
+    files = sorted(
+        (p for p in folder.iterdir() if p.is_file() and p.suffix.lower() == ".scad"),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )[:cap]
+    if not files:
+        return "No crash backups found."
+    rows = []
+    for p in files:
+        try:
+            st = p.stat()
+            first_line = ""
+            with p.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    s = line.strip()
+                    if s:
+                        first_line = s[:120]
+                        break
+            rows.append({
+                "filename": p.name,
+                "size_bytes": st.st_size,
+                "modified": datetime.datetime.fromtimestamp(st.st_mtime).isoformat(timespec="seconds"),
+                "preview": first_line,
+            })
+        except OSError:
+            continue
+    if not rows:
+        return "No crash backups found."
+    return json.dumps(rows, indent=2)
+
+
+def read_crash_backup(
+    ctx: AIToolContext,
+    filename: str,
+    start_line: int | None = None,
+    end_line: int | None = None,
+) -> str:
+    """Read a crash-backup .scad file by basename from BelfrySCAD's backups dir."""
+    name = (filename or "").strip()
+    if (not name or "/" in name or "\\" in name or ".." in name
+            or Path(name).name != name or not name.lower().endswith(".scad")):
+        return (f"Error: invalid backup filename {filename!r}. "
+                "Pass a plain .scad filename from list_crash_backups.")
+    folder = _backups_root(ctx)
+    try:
+        root = folder.resolve()
+        target = (root / name).resolve()
+        target.relative_to(root)
+    except (OSError, ValueError):
+        return f"Error: backup file {filename!r} is outside the backups directory."
+    if not target.is_file():
+        return f"Error: crash backup {name!r} was not found."
+    try:
+        text = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as e:
+        return f"Error: could not read crash backup {name!r} ({e})."
+    if not text.strip():
+        return f"(backup {name} is empty)"
+    if start_line is None and end_line is None:
+        return text
+    return _slice_file_text(text, start_line, end_line)
 
 
 def _project_roots(ctx: AIToolContext) -> list[Path]:
@@ -1130,17 +1226,24 @@ def close_ai_tab(ctx: AIToolContext, id: int) -> str:
 
 def read_open_script(
     ctx: AIToolContext,
-    id: int,
+    id: int | None = None,
     start_line: int | None = None,
     end_line: int | None = None,
+    tab_id: int | None = None,
 ) -> str:
-    tab = _find_tab(ctx, id)
-    if tab is None:
-        return f"Error: no open script with id {id}."
+    resolved_id = id if id is not None else tab_id
+    if resolved_id is None:
+        tab = active_tab(ctx)
+        if tab is None:
+            return "Error: no open script tabs."
+    else:
+        tab = _find_tab(ctx, resolved_id)
+        if tab is None:
+            return f"Error: no open script with id {resolved_id}."
     if not tab.text.strip():
         # Said outright: an empty string back from a tool reads as the tool
         # having failed, not as an empty file.
-        return f"(script {id} is empty)"
+        return f"(script {tab.id} is empty)"
     if start_line is None and end_line is None:
         return tab.text
     return _slice_file_text(tab.text, start_line, end_line)
@@ -1279,12 +1382,22 @@ def _customizer():
     return describe_parameters, write_back_value
 
 
-def list_parameters(ctx: AIToolContext, id: int) -> str:
+def list_parameters(
+    ctx: AIToolContext,
+    id: int | None = None,
+    tab_id: int | None = None,
+) -> str:
     """The script's customizer parameters, as the Customizer pane shows
     them: current value, type, group, and whatever constrains it."""
-    tab = _find_tab(ctx, id)
-    if tab is None:
-        return f"Error: no open script with id {id}."
+    resolved_id = id if id is not None else tab_id
+    if resolved_id is None:
+        tab = active_tab(ctx)
+        if tab is None:
+            return "Error: no open script tabs."
+    else:
+        tab = _find_tab(ctx, resolved_id)
+        if tab is None:
+            return f"Error: no open script with id {resolved_id}."
     describe, _ = _customizer()
     try:
         params = describe(tab.text)
@@ -1546,6 +1659,9 @@ def view_viewport(ctx: AIToolContext, view: str = "current",
         )
 
     if ctx.capture_view is None:
+        if view == "current" and plain:
+            return ("Error: there is no rendered view available yet. "
+                    "Render the script first.")
         return "Error: only the current view is available in this session."
     got = ctx.capture_view(view, overrides)
     if not got:
@@ -1625,13 +1741,10 @@ def _render_failed(err: str) -> str:
 
 
 def _wait_for_render(what: str) -> str:
-    """What to tell the model when there is nothing to read yet. A render is
-    asynchronous, so 'in progress' is the normal answer immediately after
-    one is triggered -- the model needs to be told to come back, not to ask
-    the user for something already underway."""
-    return (f"A render is in progress, so {what} isn't available yet. Call "
-            'schedule_followup(when="render") to be prompted again as soon '
-            "as it finishes.")
+    """What to tell the model when there is nothing to read yet."""
+    return (f"A render is in progress, so {what} isn't available yet. Wait for "
+            "the render to finish (or call render_tab / cad.render()) and try "
+            "again.")
 
 
 def read_console(ctx: AIToolContext) -> str:
@@ -1656,10 +1769,8 @@ def describe_geometry(ctx: AIToolContext) -> str:
     if state.get("render_error"):
         return _render_failed(state["render_error"])
     if not state.get("geometry"):
-        return ("Error: nothing has been rendered yet. Call render() to "
-                "render the current script, then "
-                'schedule_followup(when="render") to be prompted with the '
-                "result.")
+        return ("Error: nothing has been rendered yet. Render the script first "
+                "(e.g. render_tab / push_preview_tab or cad.render()).")
     return state["geometry"]
 
 
@@ -1694,8 +1805,8 @@ def check_geometry(ctx: AIToolContext) -> str:
     if state.get("render_error"):
         return _render_failed(state["render_error"])
     if not state.get("geometry"):
-        return ("Error: nothing has been rendered yet. Call render() first, "
-                'then schedule_followup(when="render").')
+        return ("Error: nothing has been rendered yet. Render the script first "
+                "(e.g. render_tab / push_preview_tab or cad.render()).")
     try:
         out = ctx.check_geometry()
     except Exception as e:      # noqa: BLE001
@@ -1712,10 +1823,9 @@ def read_profile(ctx: AIToolContext) -> str:
     except Exception as e:      # noqa: BLE001
         return f"Error: the profile could not be read ({e})."
     if not out:
-        return ("Error: nothing has been profiled yet. Call "
-                'render(profile=true) and then schedule_followup(when='
-                '"render"); the user can also run Design > Render with '
-                "Profiling themselves.")
+        return ("Error: nothing has been profiled yet. Run a profiled render "
+                "first (e.g. render_tab(profile=true) / cad.render(profile=True)), "
+                "or Design > Render with Profiling.")
     return out
 
 
@@ -2069,25 +2179,79 @@ TOOLS: list[dict] = [
     },
     {
         "name": "list_open_scripts",
-        "description": "List the scripts the user currently has open, with their ids.",
+        "description": (
+            "List the scripts the user currently has open, with their ids, "
+            "paths, modified/active flags, and AI preview metadata (if any)."
+        ),
         "json_schema": {"type": "object", "properties": {}, "required": []},
         "handler": list_open_scripts,
     },
     {
-        "name": "read_open_script",
-        "description": ("Read the current live contents of one open script, "
-                        "by id (including unsaved edits). Optionally pass "
-                        "start_line/end_line to read a specific line range."),
+        "name": "list_crash_backups",
+        "description": (
+            "List .scad crash-backup files saved automatically by BelfrySCAD "
+            "on render (newest first). Use this after an unexpected crash or "
+            "restart to find unsaved work or [AI] preview tabs without "
+            "accessing the user's filesystem directly."
+        ),
         "json_schema": {
             "type": "object",
             "properties": {
-                "id": {"type": "integer"},
+                "limit": {
+                    "type": "integer",
+                    "description": "Max backups to return (default 30, max 100).",
+                },
+            },
+            "required": [],
+        },
+        "handler": list_crash_backups,
+    },
+    {
+        "name": "read_crash_backup",
+        "description": (
+            "Read a crash-backup .scad file by filename from "
+            "list_crash_backups so you can inspect or restore it via "
+            "push_preview_tab."
+        ),
+        "json_schema": {
+            "type": "object",
+            "properties": {
+                "filename": {
+                    "type": "string",
+                    "description": "Plain .scad filename from list_crash_backups.",
+                },
+                "start_line": {
+                    "type": "integer",
+                    "description": "1-based first line to read. Optional.",
+                },
+                "end_line": {
+                    "type": "integer",
+                    "description": "1-based last line to read (inclusive). Optional.",
+                },
+            },
+            "required": ["filename"],
+        },
+        "handler": read_crash_backup,
+    },
+    {
+        "name": "read_open_script",
+        "description": ("Read the current live contents of one open script, "
+                        "by id/tab_id (defaults to the active tab, including "
+                        "unsaved edits). Optionally pass start_line/end_line "
+                        "to read a specific line range."),
+        "json_schema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer",
+                       "description": "Open tab ID (defaults to active tab)."},
+                "tab_id": {"type": "integer",
+                           "description": "Alias for id."},
                 "start_line": {"type": "integer",
                                "description": "1-based first line to read. Optional."},
                 "end_line": {"type": "integer",
                              "description": "1-based last line to read (inclusive). Optional."},
             },
-            "required": ["id"],
+            "required": [],
         },
         "handler": read_open_script,
     },
@@ -2152,8 +2316,13 @@ TOOLS: list[dict] = [
             "when the script already exposes what you need."),
         "json_schema": {
             "type": "object",
-            "properties": {"id": {"type": "integer"}},
-            "required": ["id"],
+            "properties": {
+                "id": {"type": "integer",
+                       "description": "Open tab ID (defaults to active tab)."},
+                "tab_id": {"type": "integer",
+                           "description": "Alias for id."},
+            },
+            "required": [],
         },
         "handler": list_parameters,
     },
